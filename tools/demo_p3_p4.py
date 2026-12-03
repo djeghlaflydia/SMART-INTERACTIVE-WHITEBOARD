@@ -1,35 +1,51 @@
 """
-demo_p3_p4.py
-Démonstration intégrée P1 + P2 + P3 + P4 sur un tableau blanc 1280x720.
+demo_p3_p4.py - Demonstration integree P1 + P2 + P3 + P4 (tableau 1280x720).
 
-Modes d'exécution :
-  1. Mode réel (caméra P1 + calibration P2 + télécommande P3 + interaction P4) :
-       python3 -m tools.demo_p3_p4
-  2. Mode simulation sans caméra (souris = pointeur, touche 'l' = perte temporaire) :
-       python3 -m tools.demo_p3_p4 --simulate
+Lancer depuis la racine du projet :
+    python -m tools.demo_p3_p4                 # camera reelle
+    python -m tools.demo_p3_p4 --simulate      # sans camera (souris = pointeur)
 
-Contrôles :
-  - Bouton NEXT (ou touche 'n')     : CLIC GAUCHE (activer bouton UI ou dessiner un point/trait)
-  - Bouton PREVIOUS (ou touche 'p') : CLIC DROIT  (changer de couleur / effacer dernier repère)
-  - Touche 'c'                      : Effacer le tableau
-  - Touche 'l' (mode --simulate)    : Simuler une perte temporaire du pointeur
-  - Touche 'q' ou ESC               : Quitter
+Deux fenetres s'ouvrent EN MEME TEMPS :
+  - "Camera view" : image camera, tableau calibre, pointeur, coordonnees
+  - "Board"       : la mini-application de test (palette, gomme, effacer)
+
+Controles :
+  - NEXT (ou touche n)     : CLIC GAUCHE (bouton ou dessin)
+  - PREVIOUS (ou touche p) : CLIC DROIT  (couleur suivante)
+  - touche c               : effacer le tableau
+  - touche l (--simulate)  : simuler une perte du pointeur
+  - Q ou Echap             : quitter
 """
 
 import argparse
+import os
+import sys
 import time
 
 import cv2
 import numpy as np
 
-from p1.tracker import PointerTracker
-from p2.calibration import BoardCalibration
-from p2.transformer import BoardTransformer
-from p3.remote import RemoteController
-from p4 import ClickType, InteractionManager, PointerStatus, UIZone, UIZoneManager
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
-BOARD_W = 1280
-BOARD_H = 720
+from p1.tracker import PointerTracker                                    # noqa: E402
+from p2.transformer import BoardTransformer                              # noqa: E402
+from p3.remote import RemoteController                                   # noqa: E402
+from p4 import ClickType, InteractionManager, PointerStatus, UIZone, UIZoneManager  # noqa: E402
+from tools.common import (                                               # noqa: E402
+    BOARD_H,
+    BOARD_W,
+    CAMERA_WINDOW,
+    BoardWindow,
+    IdentityTransformer,
+    add_common_args,
+    draw_camera_view,
+    load_configuration,
+    parse_pos,
+    run_calibration,
+)
+
 TOOLBAR_H = 70
 
 PALETTE = [
@@ -38,20 +54,6 @@ PALETTE = [
     ("btn_orange", "Orange", (30, 140, 255)),
     ("btn_purple", "Violet", (200, 80, 180)),
 ]
-
-
-class IdentityTransformer:
-    """Transformateur identité utilisé uniquement en mode --simulate."""
-
-    def __init__(self, width=BOARD_W, height=BOARD_H):
-        self.w = width
-        self.h = height
-
-    def transform_clamped(self, x, y):
-        inside = (0.0 <= x < self.w) and (0.0 <= y < self.h)
-        cx = max(0.0, min(self.w - 1.0, float(x)))
-        cy = max(0.0, min(self.h - 1.0, float(y)))
-        return cx, cy, inside
 
 
 def build_ui_zones(state):
@@ -68,18 +70,9 @@ def build_ui_zones(state):
                     state["status_msg"] = f"Couleur selectionnee : {color_name}"
             return _cb
 
-        zones.add_zone(
-            UIZone(
-                zone_id=zid,
-                x=x_cursor,
-                y=12,
-                width=110,
-                height=46,
-                label=label,
-                z_index=10,
-                on_click=make_color_cb(idx, label),
-            )
-        )
+        zones.add_zone(UIZone(zone_id=zid, x=x_cursor, y=12, width=110, height=46,
+                              label=label, z_index=10,
+                              on_click=make_color_cb(idx, label)))
         x_cursor += 125
 
     def on_eraser(event):
@@ -87,18 +80,8 @@ def build_ui_zones(state):
             state["eraser"] = not state["eraser"]
             state["status_msg"] = "Mode Gomme" if state["eraser"] else "Mode Dessin"
 
-    zones.add_zone(
-        UIZone(
-            zone_id="btn_eraser",
-            x=x_cursor,
-            y=12,
-            width=120,
-            height=46,
-            label="Gomme",
-            z_index=10,
-            on_click=on_eraser,
-        )
-    )
+    zones.add_zone(UIZone(zone_id="btn_eraser", x=x_cursor, y=12, width=120, height=46,
+                          label="Gomme", z_index=10, on_click=on_eraser))
     x_cursor += 135
 
     def on_clear(event):
@@ -107,18 +90,8 @@ def build_ui_zones(state):
             state["last_draw_pt"] = None
             state["status_msg"] = "Tableau efface !"
 
-    zones.add_zone(
-        UIZone(
-            zone_id="btn_clear",
-            x=x_cursor,
-            y=12,
-            width=120,
-            height=46,
-            label="Effacer",
-            z_index=10,
-            on_click=on_clear,
-        )
-    )
+    zones.add_zone(UIZone(zone_id="btn_clear", x=x_cursor, y=12, width=120, height=46,
+                          label="Effacer", z_index=10, on_click=on_clear))
 
     def on_canvas_click(event):
         bx, by = int(event.x), int(event.y)
@@ -139,29 +112,17 @@ def build_ui_zones(state):
             state["color_idx"] = (state["color_idx"] + 1) % len(PALETTE)
             state["eraser"] = False
             state["last_draw_pt"] = None
-            name = PALETTE[state["color_idx"]][1]
-            state["status_msg"] = f"Clic Droit (PREV) -> Couleur: {name}"
+            state["status_msg"] = f"Clic Droit (PREV) -> Couleur: {PALETTE[state['color_idx']][1]}"
 
-    zones.add_zone(
-        UIZone(
-            zone_id="canvas_area",
-            x=0,
-            y=TOOLBAR_H,
-            width=BOARD_W,
-            height=BOARD_H - TOOLBAR_H,
-            label="Canvas",
-            z_index=1,
-            on_click=on_canvas_click,
-        )
-    )
+    zones.add_zone(UIZone(zone_id="canvas_area", x=0, y=TOOLBAR_H, width=BOARD_W,
+                          height=BOARD_H - TOOLBAR_H, label="Canvas", z_index=1,
+                          on_click=on_canvas_click))
     return zones
 
 
 def render_frame(state, snapshot, ripples):
     """Construit l'image 1280x720 avec barre d'outils, curseur et feedback clics."""
     frame = state["canvas"].copy()
-
-    # Barre d'outils
     cv2.rectangle(frame, (0, 0), (BOARD_W, TOOLBAR_H), (40, 44, 52), -1)
 
     for idx, (zid, label, bgr) in enumerate(PALETTE):
@@ -182,20 +143,16 @@ def render_frame(state, snapshot, ripples):
         cv2.rectangle(frame, (x0, y0), (x1, y1), (180, 185, 195), 1)
         cv2.putText(frame, zone.label, (x0 + 16, y0 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
-    # HUD statut en haut à droite
     hud_text = f"{snapshot.status} | {state['status_msg']}"
     cv2.putText(frame, hud_text[:58], (710, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (220, 230, 240), 1)
 
-    # Effets visuels des clics récents
     now = time.time()
     ripples[:] = [r for r in ripples if now - r["t"] < 0.45]
     for r in ripples:
-        dt = now - r["t"]
-        radius = int(10 + dt * 70)
+        radius = int(10 + (now - r["t"]) * 70)
         col = (60, 210, 90) if r["type"] == ClickType.LEFT else (40, 160, 255)
         cv2.circle(frame, (int(r["x"]), int(r["y"])), radius, col, 2)
 
-    # Curseur du pointeur
     pos = snapshot.position()
     if pos is not None:
         px, py = int(pos[0]), int(pos[1])
@@ -210,64 +167,62 @@ def render_frame(state, snapshot, ripples):
     elif snapshot.last_valid_x is not None:
         px, py = int(snapshot.last_valid_x), int(snapshot.last_valid_y)
         cv2.drawMarker(frame, (px, py), (0, 0, 220), cv2.MARKER_CROSS, 18, 2)
-
     return frame
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Démo intégrée P1 + P2 + P3 + P4")
-    parser.add_argument("--simulate", action="store_true", help="Simuler le pointeur avec la souris")
-    args = parser.parse_args()
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Demo integree P1 + P2 + P3 + P4")
+    add_common_args(ap)
+    args = ap.parse_args(argv)
 
-    canvas = np.full((BOARD_H, BOARD_W, 3), 250, dtype=np.uint8)
+    cfg = load_configuration(args)
+    camera_pos = parse_pos(args.camera_pos)
+    board = BoardWindow(scale=args.board_scale, fullscreen=args.fullscreen,
+                        pos=parse_pos(args.board_pos))
+
     state = {
-        "canvas": canvas,
-        "color_idx": 0,
-        "eraser": False,
-        "last_draw_pt": None,
+        "canvas": np.full((BOARD_H, BOARD_W, 3), 250, dtype=np.uint8),
+        "color_idx": 0, "eraser": False, "last_draw_pt": None,
         "status_msg": "Pret (NEXT=Clic Gauche, PREV=Clic Droit)",
     }
     zones = build_ui_zones(state)
     state["zones"] = zones
     ripples = []
-
+    sim = {"pos": (BOARD_W / 2, BOARD_H / 2), "lost": False}
     tracker = None
-    if args.simulate:
-        transformer = IdentityTransformer(BOARD_W, BOARD_H)
-    else:
-        tracker = PointerTracker("config.json")
-        tracker.start()
-        calibration = BoardCalibration()
-        corners = calibration.select_corners(tracker)
-        if corners is None:
-            tracker.stop()
-            print("Calibration annulee.")
-            return
-        transformer = BoardTransformer(BOARD_W, BOARD_H)
-        transformer.calibrate(corners, calibration.image_size)
-
-    remote = RemoteController.from_config("config.json")
-    manager = InteractionManager.from_config(
-        board_transformer=transformer,
-        config_path="config.json",
-        remote_controller=remote,
-        ui_zones=zones,
-    )
-    manager.on_event(lambda ev: ripples.append({"x": ev.x, "y": ev.y, "type": ev.click_type, "t": time.time()}))
-
-    win_name = "Smart Interactive Whiteboard — P3 + P4"
-    cv2.namedWindow(win_name, cv2.WINDOW_AUTOSIZE)
-
-    sim_mouse = {"pos": (640.0, 360.0), "lost": False}
-    if args.simulate:
-        def on_mouse(event, x, y, flags, param):
-            if event == cv2.EVENT_MOUSEMOVE:
-                sim_mouse["pos"] = (float(x), float(y))
-        cv2.setMouseCallback(win_name, on_mouse)
+    manager = None
 
     try:
+        if args.simulate:
+            transformer = IdentityTransformer()
+            board.open()
+            board.set_mouse(lambda x, y: sim.update(pos=(x, y)))
+        else:
+            tracker = PointerTracker(config=cfg).start()
+            print("Camera demarree.")
+            corners, image_size = run_calibration(tracker, board, camera_pos)
+            if corners is None:
+                print("Calibration annulee.")
+                return 1
+            transformer = BoardTransformer(BOARD_W, BOARD_H)
+            transformer.calibrate(corners, image_size)
+            print(f"Calibration terminee (erreur de reprojection {transformer.verify():.2e} px).")
+
+        remote = RemoteController.from_config(args.config)
+        manager = InteractionManager.from_config(
+            board_transformer=transformer, config_path=args.config,
+            remote_controller=remote, ui_zones=zones)
+        manager.on_event(lambda ev: ripples.append(
+            {"x": ev.x, "y": ev.y, "type": ev.click_type, "t": time.time()}))
+
+        show_camera = tracker is not None and not args.no_camera_view
+        if show_camera:
+            cv2.namedWindow(CAMERA_WINDOW)
+            if camera_pos is not None:
+                cv2.moveWindow(CAMERA_WINDOW, *camera_pos)
+
         while True:
-            key = cv2.waitKeyEx(15)
+            key = cv2.waitKeyEx(1)
             if key in (ord("q"), ord("Q"), 27):
                 break
             if key in (ord("c"), ord("C")):
@@ -276,23 +231,31 @@ def main():
                 state["status_msg"] = "Tableau efface !"
                 key = -1
             if args.simulate and key in (ord("l"), ord("L")):
-                sim_mouse["lost"] = not sim_mouse["lost"]
-                state["status_msg"] = "Pointeur SIMULE PERDU" if sim_mouse["lost"] else "Pointeur retabli"
+                sim["lost"] = not sim["lost"]
+                state["status_msg"] = "Pointeur SIMULE PERDU" if sim["lost"] else "Pointeur retabli"
                 key = -1
 
-            pointer_input = None if (args.simulate and sim_mouse["lost"]) else (
-                sim_mouse["pos"] if args.simulate else tracker.get_pointer()
-            )
-            snapshot, _ = manager.step(pointer_input, key_code=key)
+            if args.simulate:
+                pointer, pstate = (None if sim["lost"] else sim["pos"]), None
+            else:
+                pstate = tracker.get_pointer()
+                pointer = pstate
 
-            display = render_frame(state, snapshot, ripples)
-            cv2.imshow(win_name, display)
+            snapshot, _ = manager.step(pointer, key_code=key)
+
+            board.show(render_frame(state, snapshot, ripples))
+            if show_camera:
+                cv2.imshow(CAMERA_WINDOW,
+                           draw_camera_view(tracker.get_frame(), pstate, transformer,
+                                            snapshot, tracker.fps))
     finally:
         if tracker is not None:
             tracker.stop()
         cv2.destroyAllWindows()
-        print("Statistiques P4 :", manager.get_stats())
+        if manager is not None:
+            print("Statistiques P4 :", manager.get_stats())
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

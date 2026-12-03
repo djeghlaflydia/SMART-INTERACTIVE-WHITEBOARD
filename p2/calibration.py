@@ -186,6 +186,17 @@ class BoardCalibration:
                 2
             )
 
+        elif not self.error_message:
+            cv2.putText(
+                display,
+                f"Cliquez sur les 4 coins de la zone projetee ({len(self.points)}/4) - Q : quitter",
+                (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 255, 255),
+                2
+            )
+
         # Points cliques
         for i, (x, y) in enumerate(self.points):
             cv2.circle(display, (int(x), int(y)), 6, (0, 255, 0), -1)

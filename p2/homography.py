@@ -8,7 +8,9 @@ Repere tableau : origine au coin haut gauche du tableau, x vers la droite,
                  y vers le bas, dimensions board_width x board_height.
 
 Les etapes essentielles (ordre des coins, validation du quadrilatere,
-calcul de la matrice H, application de H) 
+calcul de la matrice H, application de H) sont reimplementees ici
+avec NumPy uniquement. OpenCV n'est utilise que dans
+compare_with_opencv(), pour verifier notre resultat.
 """
 
 import numpy as np

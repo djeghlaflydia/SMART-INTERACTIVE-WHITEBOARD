@@ -1,162 +1,151 @@
 """
-demo_p2.py
-Demonstration de P2 : calibration, homographie et transformation
-de la position du pointeur detecte par P1.
+demo_p2.py - Demonstration de P2 : calibration, homographie, transformation.
 
-Utilisation :
-    python demo_p2.py
+Lancer depuis la racine du projet :
+    python -m tools.demo_p2
+    python -m tools.demo_p2 --rectified      (ajoute la vue "tableau redresse")
 
-Etapes :
-    1. Cliquez sur les 4 coins du tableau (la selection est validee
-       automatiquement).
-    2. Le pointeur detecte par P1 est transforme en coordonnees tableau.
+Deux fenetres, ouvertes ensemble pour comparer :
+  - Camera view : image camera, contour du tableau calibre, pointeur P1
+  - Board       : le tableau (1280 x 720) avec le pointeur a la position
+                  calculee par l'homographie (si les deux bougent pareil,
+                  la calibration est bonne)
 
-Touche Q : quitter.
+Touche Q ou Echap : quitter.
 """
+
+import argparse
+import os
+import sys
 
 import cv2
 import numpy as np
 
-from p1.tracker import PointerTracker
-from p2.calibration import BoardCalibration
-from p2.transformer import BoardTransformer
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
-BOARD_WIDTH = 1280     # doit correspondre a la fenetre projetee de P5
-BOARD_HEIGHT = 720
-
-# Fenetre "vue redressee" : utile pour verifier la perspective, mais
-# couteuse en calcul (mettre True seulement pour la verification).
-SHOW_RECTIFIED_VIEW = False
-
-
-def draw_overlay(frame, transformer):
-    """Dessine le contour du tableau calibre sur l'image camera."""
-
-    cv2.polylines(
-        frame,
-        [transformer.camera_points.astype(np.int32)],
-        True,
-        (255, 200, 0),
-        2
-    )
+from p1.tracker import PointerTracker                                    # noqa: E402
+from p2.transformer import BoardTransformer                              # noqa: E402
+from p5.draw_ops import draw_ring, draw_segment, fill_rect               # noqa: E402
+from p5.ui import put_text                                                # noqa: E402
+from tools.common import (                                               # noqa: E402
+    BOARD_H,
+    BOARD_W,
+    CAMERA_WINDOW,
+    BoardWindow,
+    add_common_args,
+    draw_camera_view,
+    load_configuration,
+    parse_pos,
+    run_calibration,
+)
 
 
-def show_rectified_view(frame, transformer):
-    """
-    Affiche le tableau 'redresse' pour verifier visuellement que la
-    perspective est corrigee. (cv2.warpPerspective : affichage seulement,
-    le calcul de la matrice est fait par notre code NumPy.)
-    """
+class _Snap:
+    """Petit objet compatible avec draw_camera_view (position tableau)."""
 
-    width, height = transformer.board_size
+    def __init__(self, pos, inside):
+        self._pos = pos
+        self.status = "TRACKING" if inside else "OUT_OF_BOARD"
 
-    warped = cv2.warpPerspective(
-        frame,
-        transformer.get_matrix(),
-        (width, height)
-    )
-
-    cv2.imshow(
-        "P2 - Vue redressee (verification)",
-        cv2.resize(warped, (width // 2, height // 2))
-    )
+    def position(self):
+        return self._pos
 
 
-def main():
-    tracker = PointerTracker("config.json")
+def board_map(pos, inside):
+    """Tableau 1280 x 720 avec grille, coins et position du pointeur."""
+    img = np.full((BOARD_H, BOARD_W, 3), 250, np.uint8)
+    for x in range(0, BOARD_W, 160):
+        fill_rect(img, x, 0, x + 2, BOARD_H, (215, 215, 215))
+    for y in range(0, BOARD_H, 160):
+        fill_rect(img, 0, y, BOARD_W, y + 2, (215, 215, 215))
+    fill_rect(img, 0, 0, BOARD_W, 6, (60, 60, 60))
+    fill_rect(img, 0, BOARD_H - 6, BOARD_W, BOARD_H, (60, 60, 60))
+    fill_rect(img, 0, 0, 6, BOARD_H, (60, 60, 60))
+    fill_rect(img, BOARD_W - 6, 0, BOARD_W, BOARD_H, (60, 60, 60))
+    for name, x, y in (("TL (0,0)", 14, 36), ("TR", BOARD_W - 60, 36),
+                       ("BL", 14, BOARD_H - 16), ("BR", BOARD_W - 60, BOARD_H - 16)):
+        put_text(img, name, x, y, 0.7, (90, 90, 90), 2)
+    if pos is not None:
+        x, y = pos
+        color = (0, 170, 0) if inside else (0, 0, 220)
+        draw_segment(img, x - 40, y, x + 40, y, 1.5, color)
+        draw_segment(img, x, y - 40, x, y + 40, 1.5, color)
+        draw_ring(img, x, y, 16, 11, color)
+        put_text(img, f"({x:.0f}, {y:.0f})", min(x + 24, BOARD_W - 190), max(y - 16, 60),
+                 0.8, color, 2)
+    return img
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Demo P2 : calibration et homographie")
+    add_common_args(ap)
+    ap.add_argument("--rectified", action="store_true",
+                    help="afficher aussi la vue redressee (plus lent)")
+    args = ap.parse_args(argv)
+
+    cfg = load_configuration(args)
+    camera_pos = parse_pos(args.camera_pos)
+    board = BoardWindow(scale=args.board_scale, fullscreen=args.fullscreen,
+                        pos=parse_pos(args.board_pos))
+    tracker = PointerTracker(config=cfg)
 
     try:
-        # 1. Demarrer la camera
         tracker.start()
         print("Camera demarree.")
 
-        # 2. Selectionner les quatre coins du tableau
-        calibration = BoardCalibration()
-        camera_points = calibration.select_corners(tracker)
-
-        if camera_points is None:
+        corners, image_size = run_calibration(tracker, board, camera_pos)
+        if corners is None:
             print("Calibration annulee.")
-            return
+            return 1
 
-        print("\nCoins selectionnes (TL, TR, BR, BL) :")
-        for i, point in enumerate(camera_points):
-            print(f"Coin {i + 1} : {point}")
+        transformer = BoardTransformer(BOARD_W, BOARD_H)
+        transformer.calibrate(corners, image_size)
 
-        # 3. Calibrer le tableau
-        transformer = BoardTransformer(
-            board_width=BOARD_WIDTH,
-            board_height=BOARD_HEIGHT
-        )
-
-        transformer.calibrate(camera_points, calibration.image_size)
-
+        print("\nCoins (TL, TR, BR, BL) :")
+        for i, p in enumerate(corners):
+            print(f"  {i + 1} : {p}")
         print("\nMatrice d'homographie :")
         print(transformer.get_matrix())
-        print(
-            f"\nErreur de reprojection des coins : "
-            f"{transformer.verify():.2e} px"
-        )
-        print("\nCalibration terminee !")
+        print(f"\nErreur de reprojection : {transformer.verify():.2e} px")
+        print("\nQ ou Echap pour quitter.")
 
-        # 4. Tester la transformation en temps reel
-        print("\nAppuyez sur Q pour quitter.")
+        cv2.namedWindow(CAMERA_WINDOW)
+        if camera_pos is not None:
+            cv2.moveWindow(CAMERA_WINDOW, *camera_pos)
 
         while True:
+            key = cv2.waitKeyEx(1)
+            if key in (ord("q"), ord("Q"), 27):
+                break
+
             frame = tracker.get_frame()
-
-            if frame is None:
-                cv2.waitKey(1)
-                continue
-
-            draw_overlay(frame, transformer)
-
-            if SHOW_RECTIFIED_VIEW:
-                show_rectified_view(frame, transformer)
-
             state = tracker.get_pointer()
             position = state.position()
 
+            snap, board_pos, inside = None, None, False
             if position is not None:
-                x, y = position
-
                 try:
-                    board_x, board_y = transformer.transform(x, y)
-                    inside = transformer.is_inside(board_x, board_y)
-
-                    # Point detecte par P1
-                    cv2.circle(frame, (int(x), int(y)), 8, (0, 255, 0), -1)
-
-                    # Coordonnees transformees
-                    text = f"Board: ({board_x:.0f}, {board_y:.0f})"
-                    if not inside:
-                        text += " - hors tableau"
-
-                    cv2.putText(
-                        frame,
-                        text,
-                        (20, 35),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.7,
-                        (0, 255, 0) if inside else (0, 0, 255),
-                        2
-                    )
-
+                    bx, by = transformer.transform(*position)
+                    inside = transformer.is_inside(bx, by)
+                    board_pos = (bx, by)
+                    snap = _Snap(board_pos, inside)
                 except ValueError:
-                    # Point invalide (ex. a l'infini) : on l'ignore
-                    pass
+                    pass                      # point invalide : ignore
 
-            cv2.imshow("P2 - Calibration et Homographie", frame)
+            cv2.imshow(CAMERA_WINDOW,
+                       draw_camera_view(frame, state, transformer, snap, tracker.fps))
+            board.show(board_map(board_pos, inside))
 
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
-
-    except Exception as e:
-        print(f"Erreur : {e}")
-
+            if args.rectified and frame is not None:
+                warped = cv2.warpPerspective(frame, transformer.get_matrix(), (BOARD_W, BOARD_H))
+                cv2.imshow("Rectified view", cv2.resize(warped, (BOARD_W // 2, BOARD_H // 2)))
     finally:
         tracker.stop()
         cv2.destroyAllWindows()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
