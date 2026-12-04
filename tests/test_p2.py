@@ -1,11 +1,18 @@
 """
 test_p2.py
-Tests de P2 (sans camera). Lancer avec :  python test_p2.py
+Tests de P2 (sans camera). Lancer depuis la racine :  python -m tests.test_p2
 
 Principe : on simule une camera qui voit le tableau en perspective
 avec une homographie connue, puis on verifie que notre calibration
 retrouve bien les coordonnees du tableau.
 """
+
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 import numpy as np
 
@@ -117,9 +124,8 @@ def test_limites():
 
 def test_comparaison_opencv():
     """Notre matrice doit etre identique a celle d'OpenCV."""
-    try:
-        import cv2   # noqa: F401
-    except ImportError:
+    import importlib.util
+    if importlib.util.find_spec("cv2") is None:
         print("--  OpenCV absent : comparaison ignoree")
         return
 
