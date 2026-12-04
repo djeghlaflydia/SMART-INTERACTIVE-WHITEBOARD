@@ -7,7 +7,7 @@
     "backend": "auto",
     "autofocus": false,
     "auto_exposure": true,
-    "mirror": true
+    "mirror": false
   },
   "detection": {
     "method": "hand_opencv",
