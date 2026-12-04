@@ -31,6 +31,7 @@ Boutons de la telecommande :
 
 import math
 import os
+import subprocess
 import time
 import traceback
 
@@ -43,8 +44,8 @@ from p4.ui_regions import UIZone
 from .content import (
     DOC_EXTENSIONS,
     IMAGE_EXTENSIONS,
-    build_lesson_pages,
     load_document_pages,
+    load_documents_from_folder,
     load_images,
     load_single_image,
 )
@@ -227,11 +228,17 @@ class _OneEuro2D:
 
 class WhiteboardApp:
 
-    def __init__(self, ui_zones, images_dir=None):
+    def __init__(self, ui_zones, images_dir=None, docs_dir=None):
         self.zones = ui_zones
         self.images_dir = images_dir
+        if docs_dir is None:
+            docs_dir = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "assets", "documents",
+            )
+        self.docs_dir = docs_dir
         self._default_images = load_images(images_dir)
-        self._default_pages = build_lesson_pages(CW, CH)
+        self._default_doc_name, self._default_pages = load_documents_from_folder(docs_dir, CW, CH)
         self._bg_cache = {}
         self._pointer_filter = _OneEuro2D()
         self.reset()
@@ -249,8 +256,10 @@ class WhiteboardApp:
         self.eraser = False
 
         self.images = list(self._default_images)
+        self.image_layers = [DrawingLayer(CW, CH) for _ in self.images]
+        self.img_tool_mode = "draw"            # "draw" (annoter) | "move" (zoom/deplacer)
         self.pages = list(self._default_pages)
-        self.doc_name = "Built-in lesson"
+        self.doc_name = self._default_doc_name
         self.draw_layer = DrawingLayer(CW, CH)
         self.page_layers = [DrawingLayer(CW, CH) for _ in self.pages]
         self.page = 0
@@ -331,16 +340,18 @@ class WhiteboardApp:
 
         x = 10
         if s in ("draw", "lesson"):
+            has_pages = len(self.pages) > 0
             if s == "lesson":
                 buttons.append(Button("page:prev", "Prev", x, SUB_Y, 82, BTN_H,
-                                      icon="left", enabled=self.page > 0))
+                                      icon="left", enabled=has_pages and self.page > 0))
                 x += 90
                 buttons.append(Button("page:next", "Next", x, SUB_Y, 82, BTN_H,
                                       icon="right",
-                                      enabled=self.page < len(self.pages) - 1))
+                                      enabled=has_pages and self.page < len(self.pages) - 1))
                 x += 90
-                buttons.append(Button("page:info", f"Page {self.page + 1}/{len(self.pages)}",
-                                      x, SUB_Y, 126, BTN_H))
+                info_lbl = f"Page {self.page + 1}/{len(self.pages)}" if has_pages else "No doc"
+                buttons.append(Button("page:info", info_lbl, x, SUB_Y, 126, BTN_H,
+                                      enabled=has_pages))
                 x += 134
             color_x = x
             buttons.append(Button("popup:color", "Color", x, SUB_Y, 118, BTN_H,
@@ -366,6 +377,62 @@ class WhiteboardApp:
                 buttons.append(Button("doc:load", "Load", x, SUB_Y, 96, BTN_H,
                                       icon="book", style="primary"))
 
+        elif s == "images":
+            has_imgs = len(self.images) > 0
+            buttons.append(Button("img:load", "Load", x, SUB_Y, 78, BTN_H,
+                                  icon="image", style="primary"))
+            x += 84
+            buttons.append(Button("img:prev", "Prev", x, SUB_Y, 68, BTN_H,
+                                  icon="left", enabled=len(self.images) > 1))
+            x += 74
+            buttons.append(Button("img:next", "Next", x, SUB_Y, 68, BTN_H,
+                                  icon="right", enabled=len(self.images) > 1))
+            x += 74
+            buttons.append(Button("img:mode",
+                                  "Draw" if self.img_tool_mode == "draw" else "Move",
+                                  x, SUB_Y, 82, BTN_H,
+                                  icon="pen" if self.img_tool_mode == "draw" else "cursor",
+                                  kind="toggle", active=True, enabled=has_imgs))
+            x += 88
+            color_x = x
+            buttons.append(Button("popup:color", "Color", x, SUB_Y, 96, BTN_H,
+                                  color=PALETTE[self.color_idx][1],
+                                  active=self.popup == "color", enabled=has_imgs))
+            x += 102
+            thick_x = x
+            buttons.append(Button("popup:thick", "Size", x, SUB_Y, 80, BTN_H,
+                                  icon="dot3", active=self.popup == "thick", enabled=has_imgs))
+            x += 86
+            buttons.append(Button("pen", "Pen", x, SUB_Y, 72, BTN_H, icon="pen",
+                                  kind="toggle", active=not self.eraser, enabled=has_imgs))
+            x += 78
+            buttons.append(Button("eraser", "Eraser", x, SUB_Y, 88, BTN_H, icon="eraser",
+                                  kind="toggle", active=self.eraser, enabled=has_imgs))
+            x += 94
+            buttons.append(Button("undo", "Undo", x, SUB_Y, 74, BTN_H, icon="undo",
+                                  enabled=has_imgs))
+            x += 80
+            buttons.append(Button("clear", "Clear", x, SUB_Y, 74, BTN_H, icon="trash",
+                                  style="danger", enabled=has_imgs))
+            x += 80
+            buttons.append(Button("zoom:in", "+", x, SUB_Y, 54, BTN_H,
+                                  icon="zoom_in", enabled=has_imgs))
+            x += 60
+            buttons.append(Button("zoom:out", "-", x, SUB_Y, 54, BTN_H,
+                                  icon="zoom_out", enabled=has_imgs))
+            x += 60
+            buttons.append(Button("img:rotate", "Rot", x, SUB_Y, 64, BTN_H,
+                                  icon="reset", enabled=has_imgs))
+            x += 70
+            buttons.append(Button("zoom:reset", "Orig", x, SUB_Y, 68, BTN_H,
+                                  icon="frame", enabled=has_imgs))
+            self._info_x = 10
+
+        elif s == "objects":
+            buttons.append(Button("obj:reset", "Reset objects", x, SUB_Y, 190, BTN_H,
+                                  icon="reset"))
+
+        if s in ("draw", "lesson", "images"):
             if self.popup == "color":
                 pw = len(PALETTE) * 72 + 8
                 buttons.append(Button("popup_bg", "", color_x, Y0, pw, 60,
@@ -383,31 +450,6 @@ class WhiteboardApp:
                     buttons.append(Button(f"thick:{i}", name, thick_x + 8 + i * 118,
                                           Y0 + 8, 110, 44, icon=f"dot{i + 1}",
                                           active=i == self.thick_idx, z=20))
-
-        elif s == "images":
-            buttons.append(Button("img:load", "Load", x, SUB_Y, 94, BTN_H,
-                                  icon="image", style="primary"))
-            x += 102
-            for bid, label, w, icon in (("img:prev", "Prev", 86, "left"),
-                                        ("img:next", "Next", 86, "right")):
-                buttons.append(Button(bid, label, x, SUB_Y, w, BTN_H, icon=icon))
-                x += w + 8
-            self._info_x = x
-            buttons.append(Button("img:info", "", x, SUB_Y, 270, BTN_H))
-            x += 278
-            for bid, label, w, icon in (("zoom:in", "Zoom +", 104, "zoom_in"),
-                                        ("zoom:out", "Zoom -", 104, "zoom_out"),
-                                        ("zoom:reset", "Orig", 84, "frame"),
-                                        ("pan:left", "L", 52, "left"),
-                                        ("pan:up", "U", 52, "up"),
-                                        ("pan:down", "D", 52, "down"),
-                                        ("pan:right", "R", 52, "right")):
-                buttons.append(Button(bid, label, x, SUB_Y, w, BTN_H, icon=icon))
-                x += w + 6
-
-        elif s == "objects":
-            buttons.append(Button("obj:reset", "Reset objects", x, SUB_Y, 190, BTN_H,
-                                  icon="reset"))
 
         if self.file_browser is not None:
             buttons.extend(self._build_browser_buttons())
@@ -496,6 +538,7 @@ class WhiteboardApp:
                 return
             name = os.path.splitext(os.path.basename(path))[0]
             self.images.append((name, img))
+            self.image_layers.append(DrawingLayer(CW, CH))
             self.img_index = len(self.images) - 1
             self._reset_view()
             self.say(f"Loaded: {name}")
@@ -513,19 +556,24 @@ class WhiteboardApp:
             self.say(f"Loaded: {name} ({len(pages)}p)")
 
     def _open_os_file_dialog(self, mode):
+        """Ouvre le selecteur de fichiers natif macOS via osascript (sans Tkinter)."""
         try:
-            import tkinter as tk
-            from tkinter import filedialog
-            root = tk.Tk()
-            root.withdraw()
-            root.attributes("-topmost", True)
             if mode == "images":
-                ft = [("Images", "*.png *.jpg *.jpeg *.bmp *.webp"), ("All files", "*.*")]
+                script = (
+                    'POSIX path of (choose file with prompt "Select an image" '
+                    'of type {"png", "jpg", "jpeg", "bmp", "webp", "public.image"})'
+                )
             else:
-                ft = [("Documents & Slides", "*.pdf *.txt *.md *.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")]
-            path = filedialog.askopenfilename(title=f"Select {mode}", filetypes=ft)
-            root.destroy()
-            if path:
+                script = (
+                    'POSIX path of (choose file with prompt "Select a document" '
+                    'of type {"pdf", "txt", "md", "png", "jpg", "jpeg", "bmp", "com.adobe.pdf", "public.plain-text", "public.image"})'
+                )
+            res = subprocess.run(
+                ["/usr/bin/osascript", "-e", script],
+                capture_output=True, text=True, timeout=120,
+            )
+            path = res.stdout.strip()
+            if res.returncode == 0 and path:
                 self._load_file_into_mode(path, mode)
                 self.file_browser = None
         except Exception:
@@ -558,7 +606,12 @@ class WhiteboardApp:
             return
         if self.file_browser is not None:
             return
-        if self.screen in ("draw", "lesson") and Y0 <= y < Y0 + CH:
+        can_draw = (
+            self.screen == "draw"
+            or (self.screen == "lesson" and len(self.pages) > 0)
+            or (self.screen == "images" and len(self.images) > 0 and self.img_tool_mode == "draw")
+        )
+        if can_draw and Y0 <= y < Y0 + CH:
             if not self.pen_down:
                 self._pen_begin(x, y)
                 self.say("Eraser" if self.eraser else "Drawing")
@@ -593,10 +646,19 @@ class WhiteboardApp:
             self.popup = None
             self._relayout()
             return
-        if self.screen in ("draw", "lesson"):
+        if self.screen == "draw":
             self.pen_press(x, y, timeout=None)
+        elif self.screen == "lesson":
+            if not self.pages:
+                self._open_browser("lesson")
+            else:
+                self.pen_press(x, y, timeout=None)
         elif self.screen == "images":
-            if self.zoom > 1.01:
+            if not self.images:
+                self._open_browser("images")
+            elif self.img_tool_mode == "draw":
+                self.pen_press(x, y, timeout=None)
+            elif self.zoom > 1.01:
                 self._img_drag = {"start": (x, y), "last": (x, y), "moved": False}
             else:
                 self._zoom_at(x, y, ZOOM_STEP)
@@ -693,9 +755,19 @@ class WhiteboardApp:
         elif bid == "img:load" or bid == "img:info":
             self._open_browser("images")
         elif bid in ("img:prev", "img:next"):
-            n = len(self.images)
-            self.img_index = (self.img_index + (-1 if bid == "img:prev" else 1)) % n
-            self._reset_view()
+            if self.images:
+                n = len(self.images)
+                self.img_index = (self.img_index + (-1 if bid == "img:prev" else 1)) % n
+                self._reset_view()
+        elif bid == "img:mode":
+            self.img_tool_mode = "move" if self.img_tool_mode == "draw" else "draw"
+            self.say("Draw on image" if self.img_tool_mode == "draw" else "Move / Zoom image")
+        elif bid == "img:rotate":
+            if self.images:
+                name, im = self.images[self.img_index]
+                self.images[self.img_index] = (name, cv2.rotate(im, cv2.ROTATE_90_CLOCKWISE))
+                self._reset_view()
+                self.say("Rotated 90 deg")
         elif bid == "zoom:in":
             self._set_zoom(self.zoom * ZOOM_STEP)
         elif bid == "zoom:out":
@@ -782,15 +854,34 @@ class WhiteboardApp:
                         ]
                         self.say(msgs[i], 3.0)
                         return
-        if s in ("draw", "lesson"):
+        if s == "draw":
             if self.pen_down:
                 self._pen_up()
                 self.say("Pen up")
             else:
                 self._pen_begin(x, y)
                 self.say("Eraser down" if self.eraser else "Pen down")
+        elif s == "lesson":
+            if not self.pages:
+                self._open_browser("lesson")
+            elif self.pen_down:
+                self._pen_up()
+                self.say("Pen up")
+            else:
+                self._pen_begin(x, y)
+                self.say("Eraser down" if self.eraser else "Pen down")
         elif s == "images":
-            self._zoom_at(x, y, ZOOM_STEP)
+            if not self.images:
+                self._open_browser("images")
+            elif self.img_tool_mode == "draw":
+                if self.pen_down:
+                    self._pen_up()
+                    self.say("Pen up")
+                else:
+                    self._pen_begin(x, y)
+                    self.say("Eraser down" if self.eraser else "Pen down")
+            else:
+                self._zoom_at(x, y, ZOOM_STEP)
         elif s == "objects":
             self._object_click(x, y)
 
@@ -813,7 +904,16 @@ class WhiteboardApp:
             else:
                 self._change_page(-1)
         elif s == "images":
-            self._set_zoom(self.zoom / ZOOM_STEP)
+            if self.img_tool_mode == "draw":
+                if self.pen_down:
+                    self._pen_up()
+                    self.say("Pen up")
+                else:
+                    layer = self._active_layer()
+                    if layer is not None and layer.undo():
+                        self.say("Undo")
+            else:
+                self._set_zoom(self.zoom / ZOOM_STEP)
         elif s == "objects":
             if self.held is not None:
                 o = self.objects[self.held]
@@ -832,8 +932,10 @@ class WhiteboardApp:
     def _active_layer(self):
         if self.screen == "draw":
             return self.draw_layer
-        if self.screen == "lesson":
+        if self.screen == "lesson" and self.pages:
             return self.page_layers[self.page]
+        if self.screen == "images" and self.images:
+            return self.image_layers[self.img_index]
         return None
 
     def _pen_params(self):
@@ -899,17 +1001,23 @@ class WhiteboardApp:
     # Images : zoom et deplacement
     # ==================================================================
     def _image(self):
+        if not self.images:
+            return None
         return self.images[self.img_index][1]
 
     def _reset_view(self):
         img = self._image()
         self.zoom = 1.0
-        self.center = (img.shape[1] / 2.0, img.shape[0] / 2.0)
+        self.center = (img.shape[1] / 2.0, img.shape[0] / 2.0) if img is not None else (0.0, 0.0)
         self._view_cache = None
 
     def _geometry(self):
         """Quelle partie de l'image est affichee, et ou dans la zone de contenu."""
-        ih, iw = self._image().shape[:2]
+        img = self._image()
+        if img is None:
+            return {"x0": 0, "y0": 0, "cw": 1, "ch": 1, "scale": 1.0,
+                    "out_w": 1, "out_h": 1, "ox": 0, "oy": 0, "cx": 0.0, "cy": 0.0}
+        ih, iw = img.shape[:2]
         base = min(CW / iw, CH / ih)
         scale = base * self.zoom
         crop_w = min(float(iw), CW / scale)
@@ -1015,7 +1123,8 @@ class WhiteboardApp:
                 self.center = (g["cx"] - dx / g["scale"], g["cy"] - dy / g["scale"])
                 self._img_drag["last"] = pos
 
-        if self.screen in ("draw", "lesson") and self.pen_down:
+        if (self.screen in ("draw", "lesson")
+                or (self.screen == "images" and self.img_tool_mode == "draw")) and self.pen_down:
             self._pen_follow(pos)
         elif self.screen == "objects" and self.held is not None and pos is not None:
             self._move_held(pos)
@@ -1054,7 +1163,15 @@ class WhiteboardApp:
             elif s == "images":
                 fill_rect(bg, 0, top, W, bottom, (244, 240, 242))
             elif s == "lesson":
-                bg[top:bottom, 0:CW] = self.pages[self.page]
+                if self.pages:
+                    bg[top:bottom, 0:CW] = self.pages[self.page]
+                else:
+                    fill_rect(bg, 0, top, W, bottom, BG)
+                    draw_card(bg, 240, top + 120, W - 240, bottom - 120, r=24)
+                    put_text_center(bg, "No Document Loaded", (240, top + 150, W - 240, top + 240),
+                                    1.3, NAVY, 2, FONT_SCRIPT)
+                    put_text_center(bg, "Click anywhere here or press Load to open a real PDF, TXT, MD or Image",
+                                    (240, top + 240, W - 240, top + 310), 0.65, INK_DIM, 1)
             elif s == "objects":
                 fill_rect(bg, 0, top, W, bottom, CARD)
                 dot_grid(bg, 0, top, W, bottom, 28, (228, 222, 222), 2)
@@ -1085,16 +1202,21 @@ class WhiteboardApp:
         content = frame[Y0:Y0 + CH]
 
         if s in ("draw", "lesson"):
-            self._active_layer().composite_onto(content)
-            if (s == "lesson" and self.doc_name == "Built-in lesson"
-                    and self.page == 1 and self._selected_pipeline_step is not None):
-                i = self._selected_pipeline_step
-                box_w, gap, n = 170, 40, 6
-                bx0 = (CW - (n * box_w + (n - 1) * gap)) // 2 + i * (box_w + gap)
-                round_rect_outline(frame, bx0 - 3, Y0 + 187, bx0 + box_w + 3,
-                                   Y0 + 293, 18, NAVY, 3.5)
+            layer = self._active_layer()
+            if layer is not None:
+                layer.composite_onto(content)
         elif s == "images":
-            self._draw_image(content)
+            if self.images:
+                self._draw_image(content)
+                layer = self._active_layer()
+                if layer is not None:
+                    layer.composite_onto(content)
+            else:
+                draw_card(frame, 240, Y0 + 120, W - 240, Y0 + CH - 120, r=24)
+                put_text_center(frame, "No Image Loaded", (240, Y0 + 150, W - 240, Y0 + 240),
+                                1.3, NAVY, 2, FONT_SCRIPT)
+                put_text_center(frame, "Click anywhere here or press Load to upload a real image",
+                                (240, Y0 + 240, W - 240, Y0 + 310), 0.65, INK_DIM, 1)
         elif s == "objects":
             self._draw_objects(frame)
 
@@ -1131,13 +1253,15 @@ class WhiteboardApp:
 
     # ---- contenu -----------------------------------------------------
     def _draw_image(self, content):
-        """Image + cadre blanc + ombre. Le resultat complet est mis en cache :
-        l'ombre et le redimensionnement haute qualite ne sont recalcules que si la vue change."""
+        """Image + cadre blanc + ombre haute qualite (LANCZOS4 / AREA)."""
+        img = self._image()
+        if img is None:
+            return
         g = self._geometry()
-        key = (self.img_index, g["x0"], g["y0"], g["cw"], g["ch"], g["out_w"], g["out_h"])
+        key = (self.img_index, img.shape, g["x0"], g["y0"], g["cw"], g["ch"], g["out_w"], g["out_h"])
         if self._view_cache is None or self._view_cache[0] != key:
-            crop = self._image()[g["y0"]:g["y0"] + g["ch"], g["x0"]:g["x0"] + g["cw"]]
-            interp = cv2.INTER_AREA if g["out_w"] < g["cw"] else cv2.INTER_CUBIC
+            crop = img[g["y0"]:g["y0"] + g["ch"], g["x0"]:g["x0"] + g["cw"]]
+            interp = cv2.INTER_AREA if g["out_w"] < g["cw"] else cv2.INTER_LANCZOS4
             view = cv2.resize(crop, (g["out_w"], g["out_h"]), interpolation=interp)
             comp = content.copy()                       # fond de l'ecran Images
             x0, y0 = g["ox"], g["oy"]
@@ -1167,11 +1291,7 @@ class WhiteboardApp:
 
     # ---- barres ------------------------------------------------------
     def _draw_toolbar_texts(self, frame):
-        s = self.screen
-        if s == "images":
-            name = self.images[self.img_index][0]
-            text = f"{name} ({self.img_index + 1}/{len(self.images)})  x{self.zoom:.1f}"
-            put_text(frame, text[:30], self._info_x + 12, SUB_Y + 26, 0.56, INK, 1)
+        pass
 
     def _draw_bottom_bar(self, frame, snap):
         y = H - 12

@@ -128,7 +128,12 @@ def main(argv=None):
                 pointer = state
 
             step_key = key
-            if (key in CODES_NEXT and app.screen in ("draw", "lesson")
+            can_hold_draw = (
+                app.screen == "draw"
+                or (app.screen == "lesson" and len(app.pages) > 0)
+                or (app.screen == "images" and len(app.images) > 0 and app.img_tool_mode == "draw")
+            )
+            if (key in CODES_NEXT and can_hold_draw
                     and app.popup is None and app.file_browser is None):
                 snap_now = manager.update_pointer(pointer)
                 pos_now = snap_now.position()

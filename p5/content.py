@@ -34,7 +34,7 @@ from .ui import (
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
 DOC_EXTENSIONS = (".pdf", ".txt", ".md") + IMAGE_EXTENSIONS
-MAX_IMAGE_SIDE = 2560         # les grandes images sont reduites proprement au chargement
+MAX_IMAGE_SIDE = 3840         # les tres grandes images (>4K) sont reduites proprement au chargement
 
 
 # ======================================================================
@@ -105,8 +105,8 @@ def load_single_image(path):
 
 def load_images(folder=None):
     """
-    Charge les images du dossier (png, jpg, bmp, webp) en BGR uint8.
-    Sans dossier ou sans image : images de demonstration generees.
+    Charge uniquement les vraies images du dossier (png, jpg, bmp, webp) en BGR uint8.
+    Retourne une liste vide s'il n'y a aucune image reelle.
     """
     images = []
     if folder and os.path.isdir(folder):
@@ -117,7 +117,7 @@ def load_images(folder=None):
             if img is not None:
                 images.append((os.path.splitext(name)[0], img))
 
-    return images if images else sample_images()
+    return images
 
 
 # ======================================================================
@@ -246,7 +246,7 @@ def _fit_image_to_page(img, width, height):
     scale = min((width - 2 * pad) / float(iw), (height - 2 * pad) / float(ih))
     nw = max(1, int(round(iw * scale)))
     nh = max(1, int(round(ih * scale)))
-    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4
     resized = cv2.resize(img, (nw, nh), interpolation=interp)
     ox = (width - nw) // 2
     oy = (height - nh) // 2
@@ -306,7 +306,52 @@ def load_document_pages(path, width, height):
             return []
 
     if ext == ".pdf":
-        # 1) Essayer pypdf pour extraire le texte par page
+        # 1) Rendu haute resolution des pages PDF via macOS PDFKit (swift)
+        try:
+            import shutil
+            import subprocess
+            import tempfile
+            if os.path.isfile("/usr/bin/swift"):
+                tmp_dir = tempfile.mkdtemp(prefix="wb_pdf_")
+                try:
+                    swift_code = (
+                        "import Foundation\nimport PDFKit\nimport AppKit\n"
+                        "let url = URL(fileURLWithPath: CommandLine.arguments[1])\n"
+                        "let outDir = CommandLine.arguments[2]\n"
+                        "if let doc = PDFDocument(url: url) {\n"
+                        "  for i in 0..<doc.pageCount {\n"
+                        "    guard let page = doc.page(at: i) else { continue }\n"
+                        "    let rect = page.bounds(for: .mediaBox)\n"
+                        "    let scale: CGFloat = min(2.5, max(1.5, 1800.0 / max(rect.width, 1.0)))\n"
+                        "    let sz = NSSize(width: rect.width * scale, height: rect.height * scale)\n"
+                        "    let img = page.thumbnail(of: sz, for: .mediaBox)\n"
+                        "    if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),\n"
+                        "       let png = rep.representation(using: .png, properties: [:]) {\n"
+                        "      let outPath = String(format: \"%@/page_%04d.png\", outDir, i)\n"
+                        "      try? png.write(to: URL(fileURLWithPath: outPath))\n"
+                        "    }\n"
+                        "  }\n"
+                        "}\n"
+                    )
+                    res = subprocess.run(
+                        ["/usr/bin/swift", "-e", swift_code, path, tmp_dir],
+                        capture_output=True, timeout=25,
+                    )
+                    if res.returncode == 0:
+                        pngs = sorted(f for f in os.listdir(tmp_dir) if f.endswith(".png"))
+                        pages = []
+                        for f in pngs:
+                            im = cv2.imread(os.path.join(tmp_dir, f))
+                            if im is not None:
+                                pages.append(_fit_image_to_page(im, width, height))
+                        if pages:
+                            return pages
+                finally:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+        # 2) Repli : pypdf pour extraire le texte par page
         try:
             import pypdf
             reader = pypdf.PdfReader(path)
@@ -321,3 +366,16 @@ def load_document_pages(path, width, height):
         except Exception:
             pass
     return []
+
+
+def load_documents_from_folder(folder, width, height):
+    """Charge le premier document reel trouve dans un dossier (ou [] si vide)."""
+    if not folder or not os.path.isdir(folder):
+        return "", []
+    for name in sorted(os.listdir(folder)):
+        if name.lower().endswith(DOC_EXTENSIONS):
+            full = os.path.join(folder, name)
+            pages = load_document_pages(full, width, height)
+            if pages:
+                return os.path.splitext(name)[0], pages
+    return "", []
