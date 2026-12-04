@@ -212,3 +212,124 @@ def resize_bilinear(img, new_w, new_h):
     out = top * (1.0 - wy) + bottom * wy
 
     return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
+# ----------------------------------------------------------------------
+# Formes lissees (anti-aliasing) pour le nouveau design
+#
+# Principe : pour chaque pixel on calcule sa DISTANCE SIGNEE d a la forme
+# (negative dedans, positive dehors). L'opacite du pixel est
+#     a = clip(0.5 - d, 0, 1)
+# donc un pixel a cheval sur le bord est melange avec le fond : le bord
+# paraît lisse. Tout est en NumPy, sans cv2.
+# ----------------------------------------------------------------------
+
+def _region(img, x0, y0, x1, y1):
+    """Boite englobante (coupee a l'image) + coordonnees des centres de pixels."""
+    h, w = img.shape[:2]
+    bx0, by0 = max(0, int(np.floor(x0))), max(0, int(np.floor(y0)))
+    bx1, by1 = min(w, int(np.ceil(x1))), min(h, int(np.ceil(y1)))
+    if bx1 <= bx0 or by1 <= by0:
+        return None
+    xs = (np.arange(bx0, bx1, dtype=np.float32) + 0.5)[None, :]
+    ys = (np.arange(by0, by1, dtype=np.float32) + 0.5)[:, None]
+    return bx0, by0, bx1, by1, xs, ys
+
+
+def _blend(img, bx0, by0, bx1, by1, a, color):
+    """pixel = pixel + a * (couleur - pixel), a = opacite par pixel (h, w)."""
+    reg = img[by0:by1, bx0:bx1].astype(np.float32)
+    col = np.array(color, np.float32)
+    out = reg + (col - reg) * a[..., None]
+    img[by0:by1, bx0:bx1] = (out + 0.5).astype(np.uint8)
+
+
+def _sdf_round_rect(xs, ys, cx, cy, hw, hh, r):
+    """Distance signee a un rectangle arrondi (centre cx, cy ; demi-tailles hw, hh)."""
+    qx = np.abs(xs - cx) - (hw - r)
+    qy = np.abs(ys - cy) - (hh - r)
+    outside = np.sqrt(np.maximum(qx, 0.0) ** 2 + np.maximum(qy, 0.0) ** 2)
+    inside = np.minimum(np.maximum(qx, qy), 0.0)
+    return outside + inside - r
+
+
+def fill_round_rect(img, x0, y0, x1, y1, r, color, alpha=1.0):
+    """Rectangle a coins arrondis (rayon r), bords lisses."""
+    reg = _region(img, x0 - 1, y0 - 1, x1 + 1, y1 + 1)
+    if reg is None:
+        return
+    bx0, by0, bx1, by1, xs, ys = reg
+    r = max(0.0, min(r, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+    d = _sdf_round_rect(xs, ys, (x0 + x1) / 2.0, (y0 + y1) / 2.0,
+                        (x1 - x0) / 2.0, (y1 - y0) / 2.0, r)
+    _blend(img, bx0, by0, bx1, by1, np.clip(0.5 - d, 0.0, 1.0) * alpha, color)
+
+
+def round_rect_outline(img, x0, y0, x1, y1, r, color, t=2, alpha=1.0):
+    """Contour (epaisseur t, vers l'interieur) d'un rectangle arrondi."""
+    reg = _region(img, x0 - 1, y0 - 1, x1 + 1, y1 + 1)
+    if reg is None:
+        return
+    bx0, by0, bx1, by1, xs, ys = reg
+    r = max(0.0, min(r, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+    d = _sdf_round_rect(xs, ys, (x0 + x1) / 2.0, (y0 + y1) / 2.0,
+                        (x1 - x0) / 2.0, (y1 - y0) / 2.0, r)
+    ring = np.abs(d + t / 2.0) - t / 2.0
+    _blend(img, bx0, by0, bx1, by1, np.clip(0.5 - ring, 0.0, 1.0) * alpha, color)
+
+
+def shadow_round_rect(img, x0, y0, x1, y1, r, blur=14, dy=5,
+                      strength=0.20, color=(120, 60, 50)):
+    """Ombre douce sous un rectangle arrondi (decalee de dy vers le bas)."""
+    reg = _region(img, x0 - blur, y0 - blur + dy, x1 + blur, y1 + blur + dy)
+    if reg is None:
+        return
+    bx0, by0, bx1, by1, xs, ys = reg
+    r = max(0.0, min(r, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+    d = _sdf_round_rect(xs, ys, (x0 + x1) / 2.0, (y0 + y1) / 2.0 + dy,
+                        (x1 - x0) / 2.0, (y1 - y0) / 2.0, r)
+    a = np.clip(1.0 - d / float(blur), 0.0, 1.0) ** 2 * strength
+    _blend(img, bx0, by0, bx1, by1, a, color)
+
+
+def fill_disc(img, cx, cy, r, color, alpha=1.0):
+    """Disque lisse."""
+    reg = _region(img, cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1)
+    if reg is None:
+        return
+    bx0, by0, bx1, by1, xs, ys = reg
+    d = np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2) - r
+    _blend(img, bx0, by0, bx1, by1, np.clip(0.5 - d, 0.0, 1.0) * alpha, color)
+
+
+def ring_aa(img, cx, cy, r, t, color, alpha=1.0):
+    """Anneau lisse : rayon exterieur r, epaisseur t."""
+    reg = _region(img, cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1)
+    if reg is None:
+        return
+    bx0, by0, bx1, by1, xs, ys = reg
+    d = np.abs(np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2) - (r - t / 2.0)) - t / 2.0
+    _blend(img, bx0, by0, bx1, by1, np.clip(0.5 - d, 0.0, 1.0) * alpha, color)
+
+
+def line_aa(img, x0, y0, x1, y1, width, color, alpha=1.0):
+    """Trait lisse (meme calcul de distance au segment que capsule_region)."""
+    half = width / 2.0
+    reg = _region(img, min(x0, x1) - half - 1, min(y0, y1) - half - 1,
+                  max(x0, x1) + half + 1, max(y0, y1) + half + 1)
+    if reg is None:
+        return
+    bx0, by0, bx1, by1, xs, ys = reg
+    dx, dy = x1 - x0, y1 - y0
+    l2 = dx * dx + dy * dy
+    t = 0.0 if l2 < 1e-9 else np.clip(((xs - x0) * dx + (ys - y0) * dy) / l2, 0.0, 1.0)
+    d = np.sqrt((xs - (x0 + t * dx)) ** 2 + (ys - (y0 + t * dy)) ** 2) - half
+    _blend(img, bx0, by0, bx1, by1, np.clip(0.5 - d, 0.0, 1.0) * alpha, color)
+
+
+def dot_grid(img, x0, y0, x1, y1, step, color, radius=1):
+    """Grille de petits points (fond de tableau comme dans le template)."""
+    x0, y0, x1, y1 = _clip_rect(img, x0, y0, x1, y1)
+    for y in range(y0 + step // 2, y1, step):
+        for dy in range(-radius + 1, radius):
+            img[y + dy, x0 + step // 2:x1:step] = color

@@ -18,12 +18,19 @@ import numpy as np
 from .draw_ops import (
     downscale_mean,
     draw_segment,
+    fill_disc,
     fill_polygon_convex,
     fill_rect,
-    rect_outline,
+    fill_round_rect,
+    line_aa,
+    round_rect_outline,
+    shadow_round_rect,
     vertical_gradient,
 )
-from .ui import TEXT_DARK, WHITE, PAPER, put_text, put_text_center
+from .ui import (
+    BLUE, BORDER, FONT_SCRIPT, INK, INK_DIM, NAVY, PASTEL_BLUE, PASTEL_PURPLE,
+    PURPLE, RED, TEXT_DARK, WHITE, PAPER, put_text, put_text_center,
+)
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp")
 MAX_IMAGE_SIDE = 1600         # les grandes images sont reduites au chargement
@@ -35,7 +42,7 @@ MAX_IMAGE_SIDE = 1600         # les grandes images sont reduites au chargement
 
 def _sample_sunrise(w=960, h=540):
     img = np.zeros((h, w, 3), np.uint8)
-    vertical_gradient(img, 0, 0, w, int(h * 0.7), (200, 120, 40), (90, 170, 250))
+    vertical_gradient(img, 0, 0, w, int(h * 0.7), (214, 140, 70), (120, 180, 250))
     draw_segment(img, w * 0.68, h * 0.50, w * 0.68, h * 0.50, 62, (150, 230, 255))
     fill_polygon_convex(img, [(0, h * 0.7), (w * 0.28, h * 0.30), (w * 0.62, h * 0.7)], (90, 70, 60))
     fill_polygon_convex(img, [(w * 0.40, h * 0.7), (w * 0.72, h * 0.38), (w, h * 0.7)], (70, 55, 48))
@@ -48,7 +55,7 @@ def _sample_chart(w=960, h=540):
     img = np.full((h, w, 3), 250, np.uint8)
     fill_rect(img, 80, 70, 84, h - 70, (60, 60, 60))               # axe y
     fill_rect(img, 80, h - 74, w - 60, h - 70, (60, 60, 60))       # axe x
-    colors = [(200, 120, 40), (80, 170, 80), (60, 60, 210), (170, 80, 150)]
+    colors = [(214, 91, 47), (48, 64, 184), (206, 52, 104), (40, 150, 215)]
     values = [0.45, 0.80, 0.60, 0.95]
     for i, (v, c) in enumerate(zip(values, colors)):
         x0 = 140 + i * 190
@@ -138,26 +145,27 @@ LESSON = [
 
 
 def _title(page, text):
-    fill_rect(page, 0, 0, page.shape[1], 70, (235, 225, 215))
-    fill_rect(page, 0, 66, page.shape[1], 70, (200, 132, 40))
-    put_text(page, text, 40, 46, 1.1, TEXT_DARK, 2)
+    """En-tete de page : titre manuscrit marine + trait d'accent bleu."""
+    put_text(page, text, 44, 52, 1.35, NAVY, 2, FONT_SCRIPT)
+    fill_round_rect(page, 44, 66, 44 + 90, 71, 2.5, BLUE)
 
 
 def _bullets(page, bullets, x, y, line_gap=52, scale=0.85):
     for b in bullets:
-        fill_rect(page, x, y - 12, x + 10, y - 2, (200, 132, 40))
-        put_text(page, b, x + 28, y, scale, TEXT_DARK, 1)
+        fill_disc(page, x + 5, y - 8, 5.5, BLUE)
+        put_text(page, b, x + 28, y, scale, INK, 1)
         y += line_gap
 
 
-def _arrow(page, x0, y, x1, color=(80, 70, 65)):
-    draw_segment(page, x0, y, x1 - 12, y, 3, color)
-    fill_polygon_convex(page, [(x1, y), (x1 - 18, y - 11), (x1 - 18, y + 11)], color)
+def _arrow(page, x0, y, x1, color=NAVY):
+    line_aa(page, x0, y, x1 - 8, y, 3.5, color)
+    line_aa(page, x1, y, x1 - 14, y - 9, 3.5, color)
+    line_aa(page, x1, y, x1 - 14, y + 9, 3.5, color)
 
 
 def _poly_outline(page, pts, color, r=2.5):
     for a, b in zip(pts, pts[1:] + pts[:1]):
-        draw_segment(page, a[0], a[1], b[0], b[1], r, color)
+        line_aa(page, a[0], a[1], b[0], b[1], 2 * r, color)
 
 
 def _render_page(spec, w, h):
@@ -173,36 +181,42 @@ def _render_page(spec, w, h):
         x = (w - (n * box_w + (n - 1) * gap)) // 2
         y0, y1 = 190, 290
         for i, label in enumerate(spec["steps"]):
-            fill_rect(page, x, y0, x + box_w, y1, (230, 205, 170))
-            rect_outline(page, x, y0, x + box_w, y1, (200, 132, 40), 3)
+            shadow_round_rect(page, x, y0, x + box_w, y1, 16, blur=12, dy=4)
+            fill_round_rect(page, x, y0, x + box_w, y1, 16, PASTEL_BLUE)
+            round_rect_outline(page, x, y0, x + box_w, y1, 16, BLUE, 2.5)
             words = label.split(" ", 1)
             if len(words) == 2:
-                put_text_center(page, words[0], (x, y0, x + box_w, y0 + 55), 0.7, TEXT_DARK, 2)
-                put_text_center(page, words[1], (x, y0 + 45, x + box_w, y1), 0.7, TEXT_DARK, 2)
+                put_text_center(page, words[0], (x, y0, x + box_w, y0 + 55), 0.62, NAVY, 1, FONT_SCRIPT)
+                put_text_center(page, words[1], (x, y0 + 45, x + box_w, y1), 0.62, NAVY, 1, FONT_SCRIPT)
             else:
-                put_text_center(page, label, (x, y0, x + box_w, y1), 0.7, TEXT_DARK, 2)
+                put_text_center(page, label, (x, y0, x + box_w, y1), 0.62, NAVY, 1, FONT_SCRIPT)
             if i < n - 1:
                 _arrow(page, x + box_w + 4, (y0 + y1) // 2, x + box_w + gap - 4)
             x += box_w + gap
-        put_text_center(page, spec["caption"], (0, 340, w, 400), 0.8, (90, 80, 75), 1)
+        put_text_center(page, spec["caption"], (0, 340, w, 400), 0.75, INK_DIM, 1)
 
     elif spec["type"] == "homography":
         _bullets(page, spec["bullets"], 70, 125, 48, 0.8)
         quad = [(150, 290), (470, 270), (520, 470), (110, 480)]      # vue camera
         rect = [(780, 270), (1180, 270), (1180, 500), (780, 500)]    # tableau
-        fill_polygon_convex(page, quad, (235, 215, 190))
-        fill_polygon_convex(page, rect, (235, 215, 190))
-        _poly_outline(page, quad, (200, 132, 40))
-        _poly_outline(page, rect, (200, 132, 40))
+        for shape in (quad, rect):
+            xs = [q[0] for q in shape]
+            ys = [q[1] for q in shape]
+            shadow_round_rect(page, min(xs), min(ys), max(xs), max(ys), 6, blur=10, dy=4,
+                              strength=0.10)
+        fill_polygon_convex(page, quad, PASTEL_PURPLE)
+        fill_polygon_convex(page, rect, PASTEL_PURPLE)
+        _poly_outline(page, quad, PURPLE)
+        _poly_outline(page, rect, PURPLE)
         _arrow(page, 540, 385, 740)
-        put_text_center(page, "H (3x3)", (540, 340, 740, 375), 0.8, TEXT_DARK, 2)
-        put_text_center(page, "Camera view", (110, 500, 520, 540), 0.7, (90, 80, 75), 1)
-        put_text_center(page, "Board (1280 x 720)", (780, 520, 1180, 560), 0.7, (90, 80, 75), 1)
+        put_text_center(page, "H (3x3)", (540, 330, 740, 375), 0.9, NAVY, 1, FONT_SCRIPT)
+        put_text_center(page, "Camera view", (110, 500, 520, 540), 0.62, INK_DIM, 1)
+        put_text_center(page, "Board (1280 x 720)", (780, 520, 1180, 560), 0.62, INK_DIM, 1)
         if not spec.get("exercise"):
             for (x, y), name in zip(quad, ("TL", "TR", "BR", "BL")):
-                put_text(page, name, x - 4, y - 12, 0.7, (60, 60, 200), 2)
+                put_text(page, name, x - 4, y - 12, 0.7, RED, 2)
             for (x, y), name in zip(rect, ("TL", "TR", "BR", "BL")):
-                put_text(page, name, x - 4, y - 12, 0.7, (60, 60, 200), 2)
+                put_text(page, name, x - 4, y - 12, 0.7, RED, 2)
 
     return page
 
