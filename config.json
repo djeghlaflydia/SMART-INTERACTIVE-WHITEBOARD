@@ -7,7 +7,7 @@
     "backend": "auto",
     "autofocus": false,
     "auto_exposure": true,
-    "mirror": false
+    "mirror": true
   },
   "detection": {
     "method": "hand_opencv",
@@ -44,10 +44,13 @@
     "filter_type": "kalman",
     "alpha_min": 0.25,
     "alpha_max": 0.9,
-    "speed_scale": 25.0,
-    "dead_zone": 1.5,
+    "speed_scale": 35.0,
+    "dead_zone": 3.0,
     "max_lost_frames": 5,
-    "max_jump": 150.0
+    "max_jump": 150.0,
+    "kalman_q": 0.05,
+    "kalman_r_still": 80.0,
+    "kalman_r_move": 1.8
   },
   "remote": {
     "debounce_ms": 180,

@@ -321,6 +321,46 @@ def test_rendu_toujours_valide():
     print("OK  rendu 1280x720 pour chaque ecran")
 
 
+def test_active_click_et_chargement_reel():
+    import tempfile
+    from p5.content import load_document_pages, load_single_image
+    s = Sim()
+    s.press("goto:draw")
+
+    # Active-click press/release
+    s.app.pen_press(300, 300)
+    assert s.app.pen_down
+    s.move(400, 350)
+    assert ink(s.app.draw_layer) > 100
+    s.app.pen_release()
+    assert not s.app.pen_down
+
+    # Chargement document texte reel + navigateur in-app
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as tf:
+        tf.write("# My Real Document\nLine 1 of content\nLine 2 of content\n")
+        doc_path = tf.name
+    try:
+        pages = load_document_pages(doc_path, 1280, 574)
+        assert len(pages) == 1 and pages[0].shape == (574, 1280, 3)
+        s.press("goto:lesson")
+        s.press("doc:load")
+        assert s.app.file_browser is not None
+        s.app.render()
+        s.press("fb:close")
+        assert s.app.file_browser is None
+        s.app._load_file_into_mode(doc_path, "lesson")
+        assert len(s.app.pages) == 1 and s.app.doc_name != "Built-in lesson"
+    finally:
+        os.unlink(doc_path)
+
+    # Chargement image reelle
+    img_path = os.path.join(ROOT, "assets", "images", "flower.png")
+    if os.path.isfile(img_path):
+        loaded = load_single_image(img_path)
+        assert loaded is not None and loaded.ndim == 3
+    print("OK  active-click drawing, navigateur de fichiers et chargement document/image")
+
+
 if __name__ == "__main__":
     test_primitives()
     test_menu_et_navigation()
@@ -334,4 +374,5 @@ if __name__ == "__main__":
     test_palette_se_ferme()
     test_pointeur_hors_tableau_et_boutons_inactifs()
     test_rendu_toujours_valide()
+    test_active_click_et_chargement_reel()
     print("\nTous les tests P5 sont passes.")

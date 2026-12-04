@@ -124,18 +124,19 @@ def main():
             log.append(("screen_after_click", app.screen))
             point(300, 300)
         if i == 12:
-            return ord("n")                                   # stylo baisse
+            return ord("n")                                   # debut maintien actif
         if 13 <= i <= 40:
             point(300 + 12 * (i - 13), 300 + 4 * (i - 13))
-        if i == 42:
-            return ord("n")                                   # stylo leve
-        if i == 44:
+            if i % 3 == 0:
+                return ord("n")                               # bouton maintenu
+        if i == 55:
+            # Relachement : apres timeout, le stylo s'est releve tout seul
             log.append(("strokes", len(app.draw_layer.strokes),
                         int(app.draw_layer.alpha.sum())))
             point(70, 28)                                     # bouton Home
-        if i == 46:
+        if i == 57:
             return ord("n")
-        if i == 48:
+        if i == 59:
             log.append(("screen_end", app.screen))
             log.append(("windows_end", visible(CAMERA_WINDOW), visible(BOARD_WINDOW)))
             return ord("q")
@@ -145,8 +146,10 @@ def main():
         real_waitkey(1)
         step["i"] += 1
         k = scenario(step["i"])
-        if k != -1:
+        if step["i"] in (8, 57):
             time.sleep(0.25)                                  # > anti-rebond de P3
+        elif step["i"] == 41:
+            time.sleep(0.30)                                  # > timeout maintien actif
         return k
 
     cv2.waitKeyEx = wait_key_ex

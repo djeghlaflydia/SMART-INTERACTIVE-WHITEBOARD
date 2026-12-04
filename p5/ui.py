@@ -11,10 +11,18 @@ cv2.putText (polices Hershey, sans accents : l'interface est en anglais).
 """
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import cv2
+import numpy as np
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    _HAS_PIL = True
+except ImportError:
+    _HAS_PIL = False
 
 from .draw_ops import (
     fill_disc,
@@ -26,7 +34,58 @@ from .draw_ops import (
 )
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX                 # texte courant
-FONT_SCRIPT = cv2.FONT_HERSHEY_SCRIPT_COMPLEX   # titres / boutons (manuscrit)
+FONT_SCRIPT = cv2.FONT_HERSHEY_SCRIPT_COMPLEX   # titres / boutons
+
+_FONT_PATH_REG = None
+_FONT_PATH_BOLD = None
+for _p in ("/System/Library/Fonts/SFNS.ttf",
+           "/System/Library/Fonts/Helvetica.ttc",
+           "/System/Library/Fonts/Supplemental/Arial.ttf"):
+    if os.path.isfile(_p):
+        _FONT_PATH_REG = _p
+        _FONT_PATH_BOLD = _p
+        break
+
+_PIL_FONT_CACHE = {}
+_TEXT_MASK_CACHE = {}
+
+
+def _get_pil_font(px_size):
+    f = _PIL_FONT_CACHE.get(px_size)
+    if f is None and _HAS_PIL and _FONT_PATH_REG is not None:
+        f = ImageFont.truetype(_FONT_PATH_REG, px_size)
+        _PIL_FONT_CACHE[px_size] = f
+    return f
+
+
+def _get_text_mask(text, px_size, bold):
+    key = (text, px_size, bold)
+    cached = _TEXT_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pil_font = _get_pil_font(px_size)
+    if pil_font is None:
+        return None
+    bbox = pil_font.getbbox(text, anchor="ls")
+    if bbox is None:
+        return None
+    x0, y0, x1, y1 = bbox
+    pad = 2 if bold else 1
+    w = max(1, (x1 - x0) + 2 * pad)
+    h = max(1, (y1 - y0) + 2 * pad)
+    ascent = max(1, -y0)
+    baseline_off = pad - y0
+
+    im = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(im)
+    draw.text((pad - x0, baseline_off), text, font=pil_font, fill=255,
+              anchor="ls", stroke_width=(1 if bold else 0), stroke_fill=255)
+    mask = np.asarray(im, dtype=np.float32) / 255.0
+    if len(_TEXT_MASK_CACHE) > 600:
+        _TEXT_MASK_CACHE.clear()
+    res = (mask, w, h, pad - x0, baseline_off, ascent)
+    _TEXT_MASK_CACHE[key] = res
+    return res
 
 # ----------------------------------------------------------------------
 # Couleurs (BGR). Valeurs RGB indiquees pour reference.
@@ -39,10 +98,10 @@ AMBER = (40, 150, 215)          # RGB 215, 150, 40
 
 BG = (248, 249, 252)            # fond de l'ecran (blanc chaud)
 CARD = (255, 255, 255)
-BORDER = (236, 226, 228)        # RGB 228, 226, 236
-INK = (60, 28, 24)              # texte principal (bleu nuit)
-INK_DIM = (140, 115, 110)       # texte secondaire
-INK_OFF = (178, 170, 168)       # texte desactive
+BORDER = (220, 210, 214)        # RGB 214, 210, 220 (contour net)
+INK = (36, 20, 18)              # texte principal (contraste eleve)
+INK_DIM = (105, 88, 84)         # texte secondaire lisible
+INK_OFF = (168, 160, 158)       # texte desactive
 HOVER_FILL = (252, 238, 236)    # survol (lavande tres claire)
 SHADOW = (120, 60, 50)
 
@@ -96,13 +155,47 @@ class Button:
 # Texte
 # ----------------------------------------------------------------------
 
+def _px_size(scale, font):
+    base = 24.0 if font == FONT_SCRIPT else 23.0
+    return max(11, int(round(scale * base)))
+
+
 def text_size(text, scale=0.6, thickness=1, font=FONT):
+    if not text:
+        return 0, 0, 0
+    if _HAS_PIL and _FONT_PATH_REG is not None:
+        px = _px_size(scale, font)
+        bold = thickness >= 2 or font == FONT_SCRIPT
+        info = _get_text_mask(text, px, bold)
+        if info is not None:
+            _, w, h, _, _, ascent = info
+            return w, ascent, max(2, h - ascent)
     (w, h), base = cv2.getTextSize(text, font, scale, thickness)
     return w, h, base
 
 
 def put_text(img, text, x, y, scale=0.6, color=INK, thickness=1, font=FONT):
     """Ecrit du texte avec (x, y) = coin bas-gauche."""
+    if not text:
+        return
+    if _HAS_PIL and _FONT_PATH_REG is not None:
+        px = _px_size(scale, font)
+        bold = thickness >= 2 or font == FONT_SCRIPT
+        info = _get_text_mask(text, px, bold)
+        if info is not None:
+            mask, mw, mh, _, base_off, _ = info
+            ih, iw = img.shape[:2]
+            gx0 = int(round(x))
+            gy0 = int(round(y)) - base_off
+            sx0, sy0 = max(0, -gx0), max(0, -gy0)
+            dx0, dy0 = max(0, gx0), max(0, gy0)
+            dx1, dy1 = min(iw, gx0 + mw), min(ih, gy0 + mh)
+            if dx1 > dx0 and dy1 > dy0:
+                m = mask[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)][..., None]
+                reg = img[dy0:dy1, dx0:dx1].astype(np.float32)
+                col = np.array(color, dtype=np.float32)
+                img[dy0:dy1, dx0:dx1] = np.clip(reg * (1.0 - m) + col * m + 0.5, 0, 255).astype(np.uint8)
+            return
     cv2.putText(img, text, (int(x), int(y)), font, scale, color,
                 thickness, cv2.LINE_AA)
 

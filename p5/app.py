@@ -30,15 +30,24 @@ Boutons de la telecommande :
 """
 
 import math
+import os
 import time
 import traceback
 
+import cv2
 import numpy as np
 
 from p4.events import ClickType, PointerStatus
 from p4.ui_regions import UIZone
 
-from .content import build_lesson_pages, load_images
+from .content import (
+    DOC_EXTENSIONS,
+    IMAGE_EXTENSIONS,
+    build_lesson_pages,
+    load_document_pages,
+    load_images,
+    load_single_image,
+)
 from .draw_ops import (
     blend_rect,
     dot_grid,
@@ -133,26 +142,98 @@ HINTS = {
 }
 
 HELP_LINES = [
-    "Two remote buttons control everything:",
-    "   NEXT = LEFT click      PREVIOUS = RIGHT click",
+    "Two remote buttons (or mouse) control everything:",
+    "   NEXT = LEFT click / hold to draw      PREVIOUS = RIGHT click",
     "",
-    "Point at a button (it lights up) and press NEXT to use it.",
-    "Draw / Lesson : NEXT on the board starts the pen, NEXT again stops it.",
+    "Point at any button (it lights up) and press NEXT to use it.",
+    "Draw / Lesson : Hold NEXT (or left mouse) to draw, release to stop.",
     "                PREVIOUS stops the pen, then undoes the last stroke.",
-    "Images : NEXT zooms in where you point, PREVIOUS zooms out.",
-    "Objects: NEXT grabs an object, NEXT again drops it.",
-    "Home returns to the main menu, Reset restores the whole application.",
+    "Images : Click Load to open real images; NEXT zooms in, PREVIOUS zooms out.",
+    "Lesson : Click Load to open real PDF / TXT / MD documents or slides.",
+    "Objects: NEXT grabs or drops an object; PREVIOUS puts it back.",
     "Press Q or Esc on the keyboard to quit.",
 ]
+
+
+class _OneEuro2D:
+    """Filtre One-Euro 2D + verrouillage d'immobilite par hysteresis (tableau)."""
+
+    def __init__(self, min_cutoff=0.45, beta=0.012, d_cutoff=1.0,
+                 dead_zone=4.5, unlock_zone=6.5):
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self.dead_zone = float(dead_zone)
+        self.unlock_zone = float(unlock_zone)
+        self.reset()
+
+    def reset(self):
+        self._x = None
+        self._y = None
+        self._dx = 0.0
+        self._dy = 0.0
+        self._t = None
+        self._still = True
+
+    @staticmethod
+    def _alpha(cutoff, dt):
+        tau = 1.0 / (2.0 * math.pi * max(1e-4, cutoff))
+        return 1.0 / (1.0 + tau / max(1e-4, dt))
+
+    def filter(self, x, y, t):
+        x, y = float(x), float(y)
+        if self._x is None or self._t is None:
+            self._x, self._y, self._t = x, y, float(t)
+            self._dx = self._dy = 0.0
+            self._still = True
+            return x, y
+
+        dt = float(t) - self._t
+        if dt <= 1e-4:
+            dt = 1.0 / 30.0
+        if dt > 0.5:
+            # Saut temporel (ex. pause ou test synthetique) -> suivi direct
+            self._x, self._y, self._t = x, y, float(t)
+            self._dx = self._dy = 0.0
+            self._still = True
+            return x, y
+
+        dist = math.hypot(x - self._x, y - self._y)
+        if self._still:
+            if dist <= self.unlock_zone:
+                self._t = float(t)
+                return self._x, self._y
+            self._still = False
+        elif dist <= self.dead_zone and math.hypot(self._dx, self._dy) < 15.0:
+            self._still = True
+            self._dx = self._dy = 0.0
+            self._t = float(t)
+            return self._x, self._y
+
+        a_d = self._alpha(self.d_cutoff, dt)
+        vx = (x - self._x) / dt
+        vy = (y - self._y) / dt
+        self._dx += a_d * (vx - self._dx)
+        self._dy += a_d * (vy - self._dy)
+
+        speed = math.hypot(self._dx, self._dy)
+        cutoff = self.min_cutoff + self.beta * speed
+        a = self._alpha(cutoff, dt)
+        self._x += a * (x - self._x)
+        self._y += a * (y - self._y)
+        self._t = float(t)
+        return self._x, self._y
 
 
 class WhiteboardApp:
 
     def __init__(self, ui_zones, images_dir=None):
         self.zones = ui_zones
-        self.images = load_images(images_dir)
-        self.pages = build_lesson_pages(CW, CH)
+        self.images_dir = images_dir
+        self._default_images = load_images(images_dir)
+        self._default_pages = build_lesson_pages(CW, CH)
         self._bg_cache = {}
+        self._pointer_filter = _OneEuro2D()
         self.reset()
 
     # ==================================================================
@@ -162,16 +243,23 @@ class WhiteboardApp:
         """Remet toute l'application a l'etat initial (menu principal)."""
         self.screen = "menu"
         self.popup = None                      # None | "color" | "thick"
+        self.file_browser = None
         self.color_idx = 0
         self.thick_idx = 1
         self.eraser = False
 
+        self.images = list(self._default_images)
+        self.pages = list(self._default_pages)
+        self.doc_name = "Built-in lesson"
         self.draw_layer = DrawingLayer(CW, CH)
         self.page_layers = [DrawingLayer(CW, CH) for _ in self.pages]
         self.page = 0
+        self._selected_pipeline_step = None
 
         self.pen_down = False
         self._stroke_open = False
+        self._pen_hold_until = None
+        self._img_drag = None
 
         self.img_index = 0
         self._reset_view()
@@ -184,6 +272,8 @@ class WhiteboardApp:
         self.message = ""
         self.message_until = 0.0
         self.snapshot = None
+        self._smooth_pos = None
+        self._pointer_filter.reset()
         self._relayout()
 
     def say(self, text, seconds=2.0):
@@ -242,32 +332,39 @@ class WhiteboardApp:
         x = 10
         if s in ("draw", "lesson"):
             if s == "lesson":
-                buttons.append(Button("page:prev", "Prev", x, SUB_Y, 90, BTN_H,
+                buttons.append(Button("page:prev", "Prev", x, SUB_Y, 82, BTN_H,
                                       icon="left", enabled=self.page > 0))
-                x += 100
-                buttons.append(Button("page:next", "Next", x, SUB_Y, 90, BTN_H,
+                x += 90
+                buttons.append(Button("page:next", "Next", x, SUB_Y, 82, BTN_H,
                                       icon="right",
                                       enabled=self.page < len(self.pages) - 1))
-                x += 100 + 130                    # place pour "Page k/N"
+                x += 90
+                buttons.append(Button("page:info", f"Page {self.page + 1}/{len(self.pages)}",
+                                      x, SUB_Y, 126, BTN_H))
+                x += 134
             color_x = x
-            buttons.append(Button("popup:color", "Color", x, SUB_Y, 130, BTN_H,
+            buttons.append(Button("popup:color", "Color", x, SUB_Y, 118, BTN_H,
                                   color=PALETTE[self.color_idx][1],
                                   active=self.popup == "color"))
-            x += 140
-            thick_x = x
-            buttons.append(Button("popup:thick", "Size", x, SUB_Y, 100, BTN_H,
-                                  icon="dot3", active=self.popup == "thick"))
-            x += 110
-            buttons.append(Button("pen", "Pen", x, SUB_Y, 92, BTN_H, icon="pen",
-                                  kind="toggle", active=not self.eraser))
-            x += 102
-            buttons.append(Button("eraser", "Eraser", x, SUB_Y, 116, BTN_H, icon="eraser",
-                                  kind="toggle", active=self.eraser))
             x += 126
-            buttons.append(Button("undo", "Undo", x, SUB_Y, 104, BTN_H, icon="undo"))
-            x += 114
-            buttons.append(Button("clear", "Clear", x, SUB_Y, 106, BTN_H, icon="trash",
+            thick_x = x
+            buttons.append(Button("popup:thick", "Size", x, SUB_Y, 96, BTN_H,
+                                  icon="dot3", active=self.popup == "thick"))
+            x += 104
+            buttons.append(Button("pen", "Pen", x, SUB_Y, 86, BTN_H, icon="pen",
+                                  kind="toggle", active=not self.eraser))
+            x += 94
+            buttons.append(Button("eraser", "Eraser", x, SUB_Y, 108, BTN_H, icon="eraser",
+                                  kind="toggle", active=self.eraser))
+            x += 116
+            buttons.append(Button("undo", "Undo", x, SUB_Y, 96, BTN_H, icon="undo"))
+            x += 104
+            buttons.append(Button("clear", "Clear", x, SUB_Y, 96, BTN_H, icon="trash",
                                   style="danger"))
+            x += 104
+            if s == "lesson":
+                buttons.append(Button("doc:load", "Load", x, SUB_Y, 96, BTN_H,
+                                      icon="book", style="primary"))
 
             if self.popup == "color":
                 pw = len(PALETTE) * 72 + 8
@@ -288,27 +385,151 @@ class WhiteboardApp:
                                           active=i == self.thick_idx, z=20))
 
         elif s == "images":
-            for bid, label, w, icon in (("img:prev", "Prev", 96, "left"),
-                                        ("img:next", "Next", 96, "right")):
+            buttons.append(Button("img:load", "Load", x, SUB_Y, 94, BTN_H,
+                                  icon="image", style="primary"))
+            x += 102
+            for bid, label, w, icon in (("img:prev", "Prev", 86, "left"),
+                                        ("img:next", "Next", 86, "right")):
                 buttons.append(Button(bid, label, x, SUB_Y, w, BTN_H, icon=icon))
-                x += w + 10
+                x += w + 8
             self._info_x = x
-            x += 330
-            for bid, label, w, icon in (("zoom:in", "Zoom +", 112, "zoom_in"),
-                                        ("zoom:out", "Zoom -", 112, "zoom_out"),
-                                        ("zoom:reset", "Original", 124, "frame"),
-                                        ("pan:left", "Left", 70, "left"),
-                                        ("pan:up", "Up", 60, "up"),
-                                        ("pan:down", "Down", 70, "down"),
-                                        ("pan:right", "Right", 80, "right")):
+            buttons.append(Button("img:info", "", x, SUB_Y, 270, BTN_H))
+            x += 278
+            for bid, label, w, icon in (("zoom:in", "Zoom +", 104, "zoom_in"),
+                                        ("zoom:out", "Zoom -", 104, "zoom_out"),
+                                        ("zoom:reset", "Orig", 84, "frame"),
+                                        ("pan:left", "L", 52, "left"),
+                                        ("pan:up", "U", 52, "up"),
+                                        ("pan:down", "D", 52, "down"),
+                                        ("pan:right", "R", 52, "right")):
                 buttons.append(Button(bid, label, x, SUB_Y, w, BTN_H, icon=icon))
-                x += w + 10
+                x += w + 6
 
         elif s == "objects":
             buttons.append(Button("obj:reset", "Reset objects", x, SUB_Y, 190, BTN_H,
                                   icon="reset"))
 
+        if self.file_browser is not None:
+            buttons.extend(self._build_browser_buttons())
+
         return buttons
+
+    def _build_browser_buttons(self):
+        fb = self.file_browser
+        bx0, by0, bw, bh = 160, Y0 + 24, W - 320, CH - 48
+        btns = [Button("fb:bg", "", bx0, by0, bw, bh, kind="panel", z=29)]
+        btns.append(Button("fb:close", "Close", bx0 + bw - 110, by0 + 14, 96, 36,
+                           style="danger", z=30))
+        btns.append(Button("fb:os", "Browse OS", bx0 + bw - 252, by0 + 14, 132, 36,
+                           style="primary", z=30))
+
+        # Raccourcis dossiers
+        qx = bx0 + 20
+        qy = by0 + 62
+        for idx, (label, path) in enumerate(fb["roots"]):
+            btns.append(Button(f"fb:root:{idx}", label, qx, qy, 118, 34,
+                               active=(fb["dir"] == path), z=30))
+            qx += 126
+        btns.append(Button("fb:up", "Up", bx0 + bw - 96, qy, 76, 34, icon="up", z=30))
+
+        # Liste des fichiers/dossiers (8 par page)
+        per_page = 8
+        start = fb["page"] * per_page
+        items = fb["entries"][start:start + per_page]
+        ly = by0 + 112
+        for i, (is_dir, name, _) in enumerate(items):
+            prefix = "[DIR] " if is_dir else ""
+            btns.append(Button(f"fb:item:{start + i}", f"{prefix}{name}"[:58],
+                               bx0 + 20, ly + i * 44, bw - 40, 38, z=30))
+
+        total_pages = max(1, (len(fb["entries"]) + per_page - 1) // per_page)
+        btns.append(Button("fb:prev", "Prev", bx0 + 20, by0 + bh - 50, 96, 36,
+                           icon="left", enabled=fb["page"] > 0, z=30))
+        btns.append(Button("fb:next", "Next", bx0 + 126, by0 + bh - 50, 96, 36,
+                           icon="right", enabled=fb["page"] < total_pages - 1, z=30))
+        return btns
+
+    def _open_browser(self, mode):
+        home = os.path.expanduser("~")
+        proj_assets = os.path.dirname(self.images_dir) if self.images_dir else os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets"
+        )
+        candidates = [
+            ("Assets", proj_assets),
+            ("Desktop", os.path.join(home, "Desktop")),
+            ("Documents", os.path.join(home, "Documents")),
+            ("Downloads", os.path.join(home, "Downloads")),
+            ("Home", home),
+        ]
+        roots = [(lbl, p) for lbl, p in candidates if os.path.isdir(p)]
+        start_dir = self.images_dir if (mode == "images" and self.images_dir and os.path.isdir(self.images_dir)) else (
+            roots[0][1] if roots else home
+        )
+        self.file_browser = {"mode": mode, "dir": start_dir, "roots": roots, "entries": [], "page": 0}
+        self._scan_browser_dir()
+
+    def _scan_browser_dir(self):
+        fb = self.file_browser
+        if fb is None:
+            return
+        exts = IMAGE_EXTENSIONS if fb["mode"] == "images" else DOC_EXTENSIONS
+        dirs, files = [], []
+        try:
+            for name in sorted(os.listdir(fb["dir"]), key=str.lower):
+                if name.startswith("."):
+                    continue
+                full = os.path.join(fb["dir"], name)
+                if os.path.isdir(full):
+                    dirs.append((True, name, full))
+                elif name.lower().endswith(exts):
+                    files.append((False, name, full))
+        except OSError:
+            pass
+        fb["entries"] = dirs + files
+        fb["page"] = 0
+
+    def _load_file_into_mode(self, path, mode):
+        if mode == "images":
+            img = load_single_image(path)
+            if img is None:
+                self.say("Could not load image")
+                return
+            name = os.path.splitext(os.path.basename(path))[0]
+            self.images.append((name, img))
+            self.img_index = len(self.images) - 1
+            self._reset_view()
+            self.say(f"Loaded: {name}")
+        else:
+            pages = load_document_pages(path, CW, CH)
+            if not pages:
+                self.say("Could not load document")
+                return
+            name = os.path.splitext(os.path.basename(path))[0]
+            self.pages = pages
+            self.doc_name = name
+            self.page_layers = [DrawingLayer(CW, CH) for _ in self.pages]
+            self.page = 0
+            self._bg_cache.clear()
+            self.say(f"Loaded: {name} ({len(pages)}p)")
+
+    def _open_os_file_dialog(self, mode):
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            if mode == "images":
+                ft = [("Images", "*.png *.jpg *.jpeg *.bmp *.webp"), ("All files", "*.*")]
+            else:
+                ft = [("Documents & Slides", "*.pdf *.txt *.md *.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")]
+            path = filedialog.askopenfilename(title=f"Select {mode}", filetypes=ft)
+            root.destroy()
+            if path:
+                self._load_file_into_mode(path, mode)
+                self.file_browser = None
+        except Exception:
+            self.say("OS dialog unavailable")
 
     def _relayout(self):
         """Reconstruit les boutons et les enregistre comme zones pour P4."""
@@ -321,6 +542,76 @@ class WhiteboardApp:
         if self.screen in TOOL_SCREENS:
             self.zones.add_zone(UIZone(zone_id="canvas", x=0, y=Y0, width=CW,
                                        height=CH, label="canvas", z_index=1))
+        elif self.screen == "help":
+            self.zones.add_zone(UIZone(zone_id="help:card", x=70, y=Y0 + 24,
+                                       width=W - 140, height=CH - 48,
+                                       label="Back to menu", z_index=2))
+
+    # ==================================================================
+    # Controle actif (press-and-hold) pour souris et telecommande
+    # ==================================================================
+    def pen_press(self, x, y, timeout=None):
+        """Demarre le trace actif tant que le bouton est maintenu."""
+        if self.popup:
+            self.popup = None
+            self._relayout()
+            return
+        if self.file_browser is not None:
+            return
+        if self.screen in ("draw", "lesson") and Y0 <= y < Y0 + CH:
+            if not self.pen_down:
+                self._pen_begin(x, y)
+                self.say("Eraser" if self.eraser else "Drawing")
+            if timeout is not None:
+                self._pen_hold_until = time.time() + float(timeout)
+
+    def on_hold_keepalive(self, timeout=0.22):
+        """Prolonge le maintien actif du stylo tant que la touche est enfoncee."""
+        if self.pen_down:
+            self._pen_hold_until = time.time() + float(timeout)
+
+    def pen_release(self):
+        """Arrete le trace des que le bouton est relache."""
+        self._pen_hold_until = None
+        if self.pen_down:
+            self._pen_up()
+            self.say("Pen up")
+
+    def handle_pointer_down(self, x, y):
+        """Appui souris gauche direct sur le tableau (mode --simulate)."""
+        self.ripples.append({"x": x, "y": y, "type": ClickType.LEFT, "t": time.time()})
+        zone = self.zones.hit_test(x, y)
+        target = zone.zone_id if zone is not None else None
+        if target is None or target in ("popup_bg", "fb:bg"):
+            return
+        if target != "canvas":
+            self._pen_up()
+            self._press(target)
+            self._relayout()
+            return
+        if self.popup:
+            self.popup = None
+            self._relayout()
+            return
+        if self.screen in ("draw", "lesson"):
+            self.pen_press(x, y, timeout=None)
+        elif self.screen == "images":
+            if self.zoom > 1.01:
+                self._img_drag = {"start": (x, y), "last": (x, y), "moved": False}
+            else:
+                self._zoom_at(x, y, ZOOM_STEP)
+        elif self.screen == "objects":
+            self._object_click(x, y)
+        self._relayout()
+
+    def handle_pointer_up(self, x=None, y=None):
+        """Relachement souris gauche sur le tableau."""
+        if self._img_drag is not None:
+            moved = self._img_drag["moved"]
+            self._img_drag = None
+            if not moved and x is not None and y is not None and self.screen == "images":
+                self._zoom_at(x, y, ZOOM_STEP)
+        self.pen_release()
 
     # ==================================================================
     # Evenements P4
@@ -341,7 +632,7 @@ class WhiteboardApp:
 
     # ---- clic gauche -------------------------------------------------
     def _left(self, target, x, y):
-        if target is None or target == "popup_bg":
+        if target is None or target in ("popup_bg", "fb:bg"):
             return
         if target != "canvas":
             self._pen_up()                      # cliquer sur un bouton arrete le stylo
@@ -353,8 +644,13 @@ class WhiteboardApp:
         if not bid.startswith(("popup:", "color:", "thick:")):
             self.popup = None
 
-        if bid == "home":
+        if bid.startswith("fb:"):
+            self._browser_press(bid)
+            return
+
+        if bid == "home" or bid == "help:card":
             self.screen = "menu"
+            self.file_browser = None
             self.held = None
         elif bid == "reset":
             self.reset()
@@ -390,6 +686,12 @@ class WhiteboardApp:
                 self.say("Cleared")
         elif bid in ("page:prev", "page:next"):
             self._change_page(-1 if bid == "page:prev" else 1)
+        elif bid == "page:info":
+            self._change_page(1 if self.page < len(self.pages) - 1 else -self.page)
+        elif bid == "doc:load":
+            self._open_browser("lesson")
+        elif bid == "img:load" or bid == "img:info":
+            self._open_browser("images")
         elif bid in ("img:prev", "img:next"):
             n = len(self.images)
             self.img_index = (self.img_index + (-1 if bid == "img:prev" else 1)) % n
@@ -408,9 +710,46 @@ class WhiteboardApp:
             self.held = None
             self.say("Objects reset")
 
+    def _browser_press(self, bid):
+        fb = self.file_browser
+        if fb is None:
+            return
+        if bid == "fb:close":
+            self.file_browser = None
+        elif bid == "fb:os":
+            self._open_os_file_dialog(fb["mode"])
+        elif bid == "fb:up":
+            parent = os.path.dirname(fb["dir"])
+            if parent and parent != fb["dir"]:
+                fb["dir"] = parent
+                self._scan_browser_dir()
+        elif bid.startswith("fb:root:"):
+            idx = int(bid[8:])
+            if 0 <= idx < len(fb["roots"]):
+                fb["dir"] = fb["roots"][idx][1]
+                self._scan_browser_dir()
+        elif bid == "fb:prev":
+            fb["page"] = max(0, fb["page"] - 1)
+        elif bid == "fb:next":
+            per_page = 8
+            total_pages = max(1, (len(fb["entries"]) + per_page - 1) // per_page)
+            fb["page"] = min(total_pages - 1, fb["page"] + 1)
+        elif bid.startswith("fb:item:"):
+            idx = int(bid[8:])
+            if 0 <= idx < len(fb["entries"]):
+                is_dir, _, full = fb["entries"][idx]
+                if is_dir:
+                    fb["dir"] = full
+                    self._scan_browser_dir()
+                else:
+                    mode = fb["mode"]
+                    self._load_file_into_mode(full, mode)
+                    self.file_browser = None
+
     def _goto(self, name):
         self.screen = name
         self.popup = None
+        self.file_browser = None
         self.held = None
         if name == "images":
             self._reset_view()
@@ -419,7 +758,30 @@ class WhiteboardApp:
         if self.popup:                          # un clic ailleurs ferme la palette
             self.popup = None
             return
+        if self.file_browser is not None:
+            self.file_browser = None
+            return
         s = self.screen
+        if s == "lesson" and self.doc_name == "Built-in lesson" and self.page == 1:
+            # Les 6 boites du pipeline sont cliquables
+            box_w, gap, n = 170, 40, 6
+            bx0 = (CW - (n * box_w + (n - 1) * gap)) // 2
+            ly = y - Y0
+            if 190 <= ly <= 290:
+                for i in range(n):
+                    x0 = bx0 + i * (box_w + gap)
+                    if x0 <= x <= x0 + box_w:
+                        self._selected_pipeline_step = i
+                        msgs = [
+                            "1. Camera captures 640x480 frame",
+                            "2. P1 detects fingertip & stabilizes",
+                            "3. P2 maps camera to 1280x720 board",
+                            "4. P3 reads NEXT / PREVIOUS remote",
+                            "5. P4 dispatches click at pointer",
+                            "6. P5 renders updated board",
+                        ]
+                        self.say(msgs[i], 3.0)
+                        return
         if s in ("draw", "lesson"):
             if self.pen_down:
                 self._pen_up()
@@ -434,6 +796,9 @@ class WhiteboardApp:
 
     # ---- clic droit --------------------------------------------------
     def _right(self, x, y):
+        if self.file_browser is not None:
+            self.file_browser = None
+            return
         if self.popup:
             self.popup = None
             return
@@ -517,7 +882,7 @@ class WhiteboardApp:
             layer.end_stroke()
             color, radius, erase = self._pen_params()
             layer.begin_stroke(x, y, color, radius, erase)
-        elif d >= 1.0:
+        elif d >= 2.2:
             layer.extend_stroke(x, y)
 
     # ==================================================================
@@ -626,14 +991,35 @@ class WhiteboardApp:
     # ==================================================================
     def update(self, snapshot, now=None):
         self.snapshot = snapshot
-        pos = snapshot.position() if snapshot is not None else None
+        t = time.time() if now is None else float(now)
+        ft = getattr(snapshot, "timestamp", t) if now is None and snapshot is not None else t
+        raw_pos = snapshot.position() if snapshot is not None else None
+        if raw_pos is not None:
+            pos = self._pointer_filter.filter(raw_pos[0], raw_pos[1], ft)
+        else:
+            self._pointer_filter.reset()
+            pos = None
+        self._smooth_pos = pos
+
+        if self.pen_down and self._pen_hold_until is not None and t > self._pen_hold_until:
+            self.pen_release()
+
+        if self.screen == "images" and self._img_drag is not None and pos is not None:
+            lx, ly = self._img_drag["last"]
+            dx, dy = pos[0] - lx, pos[1] - ly
+            if math.hypot(pos[0] - self._img_drag["start"][0],
+                          pos[1] - self._img_drag["start"][1]) > 5.0:
+                self._img_drag["moved"] = True
+            if abs(dx) > 0.5 or abs(dy) > 0.5:
+                g = self._geometry()
+                self.center = (g["cx"] - dx / g["scale"], g["cy"] - dy / g["scale"])
+                self._img_drag["last"] = pos
 
         if self.screen in ("draw", "lesson") and self.pen_down:
             self._pen_follow(pos)
         elif self.screen == "objects" and self.held is not None and pos is not None:
             self._move_held(pos)
 
-        t = time.time() if now is None else now
         self.ripples = [r for r in self.ripples if t - r["t"] < 0.5]
 
     # ==================================================================
@@ -700,36 +1086,59 @@ class WhiteboardApp:
 
         if s in ("draw", "lesson"):
             self._active_layer().composite_onto(content)
+            if (s == "lesson" and self.doc_name == "Built-in lesson"
+                    and self.page == 1 and self._selected_pipeline_step is not None):
+                i = self._selected_pipeline_step
+                box_w, gap, n = 170, 40, 6
+                bx0 = (CW - (n * box_w + (n - 1) * gap)) // 2 + i * (box_w + gap)
+                round_rect_outline(frame, bx0 - 3, Y0 + 187, bx0 + box_w + 3,
+                                   Y0 + 293, 18, NAVY, 3.5)
         elif s == "images":
             self._draw_image(content)
         elif s == "objects":
             self._draw_objects(frame)
 
         # Bouton survole par le pointeur
-        pos = snap.position() if snap is not None else None
+        pos = self._smooth_pos if (snap is self.snapshot and self._smooth_pos is not None) else (
+            snap.position() if snap is not None else None
+        )
         hover = None
         if pos is not None:
             zone = self.zones.hit_test(pos[0], pos[1])
             hover = zone.zone_id if zone is not None else None
 
         for b in sorted(self.buttons, key=lambda b: b.z):
-            draw_button(frame, b, hovered=(b.id == hover and b.kind != "panel"))
+            draw_button(frame, b, hovered=(b.id == hover and b.kind not in ("panel", "fb_bg")))
+
+        if self.file_browser is not None:
+            self._draw_browser_header(frame)
 
         self._draw_toolbar_texts(frame)
         self._draw_bottom_bar(frame, snap)
         self._draw_ripples(frame)
-        self._draw_cursor(frame, snap)
+        self._draw_cursor(frame, snap, pos)
         return frame
+
+    def _draw_browser_header(self, frame):
+        fb = self.file_browser
+        bx0, by0 = 160, Y0 + 24
+        title = "Load Image" if fb["mode"] == "images" else "Load Document (PDF / TXT / MD / Image)"
+        put_text(frame, title, bx0 + 22, by0 + 38, 0.9, NAVY, 2, FONT_SCRIPT)
+        short_dir = fb["dir"]
+        if len(short_dir) > 64:
+            short_dir = "..." + short_dir[-61:]
+        put_text(frame, short_dir, bx0 + 22, by0 + 56, 0.45, INK_DIM, 1)
 
     # ---- contenu -----------------------------------------------------
     def _draw_image(self, content):
         """Image + cadre blanc + ombre. Le resultat complet est mis en cache :
-        l'ombre et le redimensionnement ne sont recalcules que si la vue change."""
+        l'ombre et le redimensionnement haute qualite ne sont recalcules que si la vue change."""
         g = self._geometry()
         key = (self.img_index, g["x0"], g["y0"], g["cw"], g["ch"], g["out_w"], g["out_h"])
         if self._view_cache is None or self._view_cache[0] != key:
             crop = self._image()[g["y0"]:g["y0"] + g["ch"], g["x0"]:g["x0"] + g["cw"]]
-            view = resize_bilinear(crop, g["out_w"], g["out_h"])
+            interp = cv2.INTER_AREA if g["out_w"] < g["cw"] else cv2.INTER_CUBIC
+            view = cv2.resize(crop, (g["out_w"], g["out_h"]), interpolation=interp)
             comp = content.copy()                       # fond de l'ecran Images
             x0, y0 = g["ox"], g["oy"]
             x1, y1 = x0 + view.shape[1], y0 + view.shape[0]
@@ -762,10 +1171,7 @@ class WhiteboardApp:
         if s == "images":
             name = self.images[self.img_index][0]
             text = f"{name} ({self.img_index + 1}/{len(self.images)})  x{self.zoom:.1f}"
-            put_text(frame, text[:34], self._info_x + 4, SUB_Y + 27, 0.6, INK, 1)
-        elif s == "lesson":
-            put_text(frame, f"Page {self.page + 1}/{len(self.pages)}", 10 + 200 + 8,
-                     SUB_Y + 27, 0.65, INK, 1, FONT_SCRIPT)
+            put_text(frame, text[:30], self._info_x + 12, SUB_Y + 26, 0.56, INK, 1)
 
     def _draw_bottom_bar(self, frame, snap):
         y = H - 12
@@ -808,12 +1214,13 @@ class WhiteboardApp:
             color = BLUE if r["type"] == ClickType.LEFT else RED
             ring_aa(frame, r["x"], r["y"], radius + 3, 4.0, color, alpha=1.0 - dt / 0.5)
 
-    def _draw_cursor(self, frame, snap):
+    def _draw_cursor(self, frame, snap, pos=None):
         """Pointeur visible (comme dans le template) : halo bleu, anneau blanc,
         point central marine. La pastille d'etat prend la couleur de P1 / P4."""
         if snap is None:
             return
-        pos = snap.position()
+        if pos is None:
+            pos = snap.position()
         if pos is None:
             if snap.last_valid_x is not None:           # perdu : croix rouge a la derniere position
                 x, y = snap.last_valid_x, snap.last_valid_y
@@ -825,7 +1232,7 @@ class WhiteboardApp:
         color = self._status_color(snap)
         # traine : 3 petits points qui s'estompent derriere le pointeur
         trail = self._trail
-        if not trail or math.hypot(trail[-1][0] - x, trail[-1][1] - y) > 6:
+        if not trail or math.hypot(trail[-1][0] - x, trail[-1][1] - y) > 10:
             trail.append((x, y))
             del trail[:-4]
         for k, (tx, ty) in enumerate(trail[:-1]):

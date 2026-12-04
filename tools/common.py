@@ -51,11 +51,11 @@ def add_common_args(ap):
     ap.add_argument("--camera-pos", default="0,0", metavar="X,Y",
                     help="position de la fenetre camera")
     ap.add_argument("--board-scale", type=float, default=None,
-                    help="echelle d'affichage du tableau (defaut : 0.5 en fenetre, 1 en plein ecran)")
+                    help="echelle d'affichage du tableau (defaut : 1.0 en fenetre et plein ecran)")
     ap.add_argument("--no-camera-view", action="store_true",
                     help="ne pas afficher la fenetre camera")
-    ap.add_argument("--keep-mirror", action="store_true",
-                    help="garder camera.mirror = true de config.json (deconseille)")
+    ap.add_argument("--no-mirror", action="store_true",
+                    help="desactiver camera.mirror meme si true dans config.json")
     return ap
 
 
@@ -67,16 +67,12 @@ def parse_pos(text):
 
 
 def load_configuration(args):
-    """Charge config.json ; impose camera.mirror = False (voir avertissement)."""
+    """Charge config.json ; respecte camera.mirror sauf si --no-mirror est passe."""
     cfg = load_config(args.config)
     if args.video:
         cfg["camera"]["index"] = args.video
 
-    if cfg["camera"].get("mirror") and not args.keep_mirror:
-        print("[ATTENTION] camera.mirror = true dans config.json : l'image serait inversee "
-              "gauche-droite et le pointeur serait INVERSE sur le tableau.\n"
-              "            Il est force a false pour cette execution "
-              "(mettez-le a false dans config.json).")
+    if getattr(args, "no_mirror", False):
         cfg["camera"]["mirror"] = False
     return cfg
 
@@ -86,34 +82,49 @@ def load_configuration(args):
 # ----------------------------------------------------------------------
 
 class BoardWindow:
-    """Fenetre qui affiche l'interface 1280 x 720 (reduite ou plein ecran)."""
+    """Fenetre qui affiche l'interface 1280 x 720 (native ou plein ecran)."""
 
     def __init__(self, scale=None, fullscreen=False, pos=None, name=BOARD_WINDOW):
         self.name = name
         self.fullscreen = fullscreen
-        self.scale = scale if scale is not None else (1.0 if fullscreen else 0.5)
+        self.scale = scale if scale is not None else 1.0
         self.pos = pos
 
     def open(self):
-        flag = cv2.WINDOW_NORMAL if self.fullscreen else cv2.WINDOW_AUTOSIZE
-        cv2.namedWindow(self.name, flag)
+        cv2.namedWindow(self.name, cv2.WINDOW_NORMAL)
+        if not self.fullscreen:
+            cv2.resizeWindow(self.name, int(BOARD_W * self.scale), int(BOARD_H * self.scale))
         if self.pos is not None:
             cv2.moveWindow(self.name, *self.pos)
         if self.fullscreen:
             cv2.setWindowProperty(self.name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
     def show(self, image):
-        """Affiche l'image (reduction d'echelle pour l'affichage seulement)."""
+        """Affiche l'image (redimensionnement haute qualite seulement si scale != 1)."""
         if not self.fullscreen and abs(self.scale - 1.0) > 1e-6:
+            interp = cv2.INTER_AREA if self.scale < 1.0 else cv2.INTER_CUBIC
             image = cv2.resize(image, (int(BOARD_W * self.scale), int(BOARD_H * self.scale)),
-                               interpolation=cv2.INTER_AREA)
+                               interpolation=interp)
         cv2.imshow(self.name, image)
 
-    def set_mouse(self, callback):
-        """callback(x, y) en coordonnees TABLEAU (1280 x 720)."""
+    def set_mouse(self, callback, on_left_down=None, on_left_up=None, on_right_down=None):
+        """Gere deplacement et clics souris en coordonnees TABLEAU (1280 x 720)."""
         def _on_mouse(event, x, y, flags, param):
+            bx, by = x / self.scale, y / self.scale
             if event == cv2.EVENT_MOUSEMOVE:
-                callback(x / self.scale, y / self.scale)
+                callback(bx, by)
+            elif event == cv2.EVENT_LBUTTONDOWN:
+                callback(bx, by)
+                if on_left_down is not None:
+                    on_left_down(bx, by)
+            elif event == cv2.EVENT_LBUTTONUP:
+                callback(bx, by)
+                if on_left_up is not None:
+                    on_left_up(bx, by)
+            elif event == cv2.EVENT_RBUTTONDOWN:
+                callback(bx, by)
+                if on_right_down is not None:
+                    on_right_down(bx, by)
         cv2.setMouseCallback(self.name, _on_mouse)
 
     def close(self):

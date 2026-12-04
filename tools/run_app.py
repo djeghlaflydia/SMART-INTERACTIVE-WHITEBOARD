@@ -33,7 +33,7 @@ if ROOT not in sys.path:
 
 from p1.tracker import PointerTracker                                    # noqa: E402
 from p2.transformer import BoardTransformer                              # noqa: E402
-from p3.remote import RemoteController                                   # noqa: E402
+from p3.remote import CODES_NEXT, RemoteController                       # noqa: E402
 from p4 import InteractionManager, UIZoneManager                         # noqa: E402
 from p5 import WhiteboardApp                                             # noqa: E402
 from tools.common import (                                               # noqa: E402
@@ -75,7 +75,13 @@ def main(argv=None):
         if args.simulate:
             transformer = IdentityTransformer()
             board.open()
-            board.set_mouse(lambda x, y: sim.update(pos=(x, y)))
+            board.set_mouse(
+                lambda x, y: sim.update(pos=(x, y)),
+                on_left_down=lambda x, y: (sim.update(pos=(x, y)), app.handle_pointer_down(x, y)),
+                on_left_up=lambda x, y: app.handle_pointer_up(x, y),
+                on_right_down=lambda x, y: (sim.update(pos=(x, y)),
+                                            manager.step((x, y), key_code=ord("p"))),
+            )
         else:
             tracker = PointerTracker(config=cfg).start()
             print("Camera demarree.")
@@ -121,7 +127,21 @@ def main(argv=None):
                 state = tracker.get_pointer()
                 pointer = state
 
-            snapshot, _ = manager.step(pointer, key_code=key)
+            step_key = key
+            if (key in CODES_NEXT and app.screen in ("draw", "lesson")
+                    and app.popup is None and app.file_browser is None):
+                snap_now = manager.update_pointer(pointer)
+                pos_now = snap_now.position()
+                if pos_now is not None:
+                    z = zones.hit_test(pos_now[0], pos_now[1])
+                    if z is not None and z.zone_id == "canvas":
+                        if app.pen_down:
+                            app.on_hold_keepalive(timeout=0.22)
+                        else:
+                            app.pen_press(pos_now[0], pos_now[1], timeout=0.50)
+                        step_key = -1
+
+            snapshot, _ = manager.step(pointer, key_code=step_key)
             app.update(snapshot)
 
             board.show(app.render(snapshot))
