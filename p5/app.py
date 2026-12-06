@@ -615,8 +615,9 @@ class WhiteboardApp:
             if not self.pen_down:
                 self._pen_begin(x, y)
                 self.say("Eraser" if self.eraser else "Drawing")
-            if timeout is not None:
-                self._pen_hold_until = time.time() + float(timeout)
+            
+            # Always update the hold timeout when a click is detected
+            self._pen_hold_until = time.time() + float(timeout if timeout is not None else 0.22)
 
     def on_hold_keepalive(self, timeout=0.22):
         """Prolonge le maintien actif du stylo tant que la touche est enfoncee."""
