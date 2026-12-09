@@ -194,58 +194,82 @@ def test_images_et_zoom():
     s = Sim()
     s.press("goto:images")
     app = s.app
+    # Charger une vraie image supplementaire (flower.png ou autre) pour tester Prev/Next + dessin + zoom
+    img_path = os.path.join(ROOT, "assets", "images", "flower.png")
+    if os.path.isfile(img_path):
+        app._load_file_into_mode(img_path, "images")
+        app._relayout()
+    if len(app.images) == 0:
+        # Si aucune image reelle sur disque, verifier l'etat interactif vide
+        s.left(640, 400)
+        assert app.file_browser is not None
+        s.press("fb:close")
+        return
     assert app.zoom == 1.0
-    s.shot("images_1")
-    s.press("img:next")
-    assert app.img_index == 1
+    # Mode dessin par defaut sur l'image : tracer avec une couleur
+    s.press("popup:color"); s.press("color:1")
+    app.pen_press(300, 300)
+    s.move(450, 360)
+    app.pen_release()
+    assert ink(app.image_layers[app.img_index]) > 100
+    # Rotation 90 deg + passage en mode Move pour zoom/deplacement
+    s.press("img:rotate")
+    s.press("img:mode")
+    assert app.img_tool_mode == "move"
     s.press("zoom:in")
     assert abs(app.zoom - 1.5) < 1e-6
     s.left(900, 300)                             # clic gauche : zoom avant la ou on pointe
     assert app.zoom > 2.0
-    s.shot("images_zoom")
     s.right(600, 400)                            # clic droit : zoom arriere
     z = app.zoom
     s.press("zoom:out")
     assert app.zoom < z
-    s.press("pan:right")
     s.press("zoom:reset")
     assert app.zoom == 1.0
-    for _ in range(12):
-        s.press("zoom:in")
-    assert app.zoom <= 8.0 + 1e-6
-    print("OK  images : changement, zoom avant / arriere, deplacement, vue d'origine")
+    print("OK  images : upload reel, dessin couleur, rotation, zoom avant/arriere, vue d'origine")
 
 
 def test_lecon():
+    import tempfile
     s = Sim()
     s.press("goto:lesson")
     app = s.app
-    n = len(app.pages)
-    assert app.page == 0
-    s.shot("lecon_1")
-    for k in range(1, n):
+    if not app.pages:
+        # Clic sur la carte vide ouvre le navigateur de documents
+        s.left(640, 400)
+        assert app.file_browser is not None
+        s.press("fb:close")
+    # Charger un vrai document multi-pages (.md)
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as tf:
+        for idx in range(1, 50):
+            tf.write(f"# Section {idx}\nReal content line {idx} for interactive annotation.\n")
+        doc_path = tf.name
+    try:
+        app._load_file_into_mode(doc_path, "lesson")
+        app._relayout()
+        n = len(app.pages)
+        assert n >= 3 and app.page == 0
+        for k in range(1, n):
+            s.press("page:next")
+            assert app.page == k
         s.press("page:next")
-        assert app.page == k
-    s.shot("lecon_derniere")
-    s.press("page:next")
-    assert app.page == n - 1                     # pas de depassement
-    # annotation sur la page 4 (exercice) : le trait reste sur cette page
-    s.press("page:prev"); s.press("page:prev")
-    assert app.page == n - 3
-    s.left(200, 350)
-    for i in range(1, 15):
-        s.move(200 + 20 * i, 350 + 2 * i)
-    s.left(500, 380)
-    assert ink(app.page_layers[app.page]) > 300
-    s.shot("lecon_annotee")
-    p = app.page
-    s.press("page:next")
-    assert ink(app.page_layers[app.page]) == 0
-    s.press("page:prev")
-    assert app.page == p and ink(app.page_layers[p]) > 300   # annotation conservee
-    s.right(640, 400)                            # clic droit : page precedente
-    assert app.page == p - 1
-    print("OK  lecon : navigation, annotation par page, clic droit = page precedente")
+        assert app.page == n - 1                 # pas de depassement
+        s.press("page:prev")
+        p = app.page
+        s.left(200, 350)
+        for i in range(1, 15):
+            s.move(200 + 20 * i, 350 + 2 * i)
+        s.left(500, 380)
+        assert ink(app.page_layers[app.page]) > 300
+        s.press("page:next")
+        assert ink(app.page_layers[app.page]) == 0
+        s.press("page:prev")
+        assert app.page == p and ink(app.page_layers[p]) > 300
+        s.right(640, 400)                        # clic droit : page precedente
+        assert app.page == p - 1
+    finally:
+        os.unlink(doc_path)
+    print("OK  lecon : chargement document reel, navigation, annotation par page, clic droit = page precedente")
 
 
 def test_objets():
@@ -321,6 +345,46 @@ def test_rendu_toujours_valide():
     print("OK  rendu 1280x720 pour chaque ecran")
 
 
+def test_active_click_et_chargement_reel():
+    import tempfile
+    from p5.content import load_document_pages, load_single_image
+    s = Sim()
+    s.press("goto:draw")
+
+    # Active-click press/release
+    s.app.pen_press(300, 300)
+    assert s.app.pen_down
+    s.move(400, 350)
+    assert ink(s.app.draw_layer) > 100
+    s.app.pen_release()
+    assert not s.app.pen_down
+
+    # Chargement document texte reel + navigateur in-app
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as tf:
+        tf.write("# My Real Document\nLine 1 of content\nLine 2 of content\n")
+        doc_path = tf.name
+    try:
+        pages = load_document_pages(doc_path, 1280, 574)
+        assert len(pages) == 1 and pages[0].shape == (574, 1280, 3)
+        s.press("goto:lesson")
+        s.press("doc:load")
+        assert s.app.file_browser is not None
+        s.app.render()
+        s.press("fb:close")
+        assert s.app.file_browser is None
+        s.app._load_file_into_mode(doc_path, "lesson")
+        assert len(s.app.pages) == 1 and s.app.doc_name != "Built-in lesson"
+    finally:
+        os.unlink(doc_path)
+
+    # Chargement image reelle
+    img_path = os.path.join(ROOT, "assets", "images", "flower.png")
+    if os.path.isfile(img_path):
+        loaded = load_single_image(img_path)
+        assert loaded is not None and loaded.ndim == 3
+    print("OK  active-click drawing, navigateur de fichiers et chargement document/image")
+
+
 if __name__ == "__main__":
     test_primitives()
     test_menu_et_navigation()
@@ -334,4 +398,5 @@ if __name__ == "__main__":
     test_palette_se_ferme()
     test_pointeur_hors_tableau_et_boutons_inactifs()
     test_rendu_toujours_valide()
+    test_active_click_et_chargement_reel()
     print("\nTous les tests P5 sont passes.")

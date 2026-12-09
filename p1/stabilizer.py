@@ -19,6 +19,7 @@ Solutions :
 
 import math
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
@@ -81,6 +82,7 @@ class PointerStabilizer:
         self.x = self.y = None
         self.lost = 10 ** 9          # nb d'images consécutives sans détection
         self._pending = None         # saut en attente de confirmation
+        self._raw_hist = deque(maxlen=3)
         self._kf_x = None
         self._kf_P = None
 
@@ -120,18 +122,26 @@ class PointerStabilizer:
             accept = True
             if self.x is None or self.lost > self.max_lost_frames:
                 # (ré)apparition : on part directement de la nouvelle position
+                self._raw_hist.clear()
+                self._raw_hist.append((det.x, det.y))
                 if self.filter_type == "kalman":
                     self._kf_init(det.x, det.y)
                 else:
                     self.x, self.y = det.x, det.y
             else:
-                if self.filter_type == "kalman":
-                    self._kf_predict()
-                d = math.hypot(det.x - self.x, det.y - self.y)
-                if d > self.max_jump:
+                self._raw_hist.append((det.x, det.y))
+                if len(self._raw_hist) == 3:
+                    mx = float(np.median([p[0] for p in self._raw_hist]))
+                    my = float(np.median([p[1] for p in self._raw_hist]))
+                else:
+                    mx, my = det.x, det.y
+                d_prev = math.hypot(mx - self.x, my - self.y)
+                if d_prev > self.max_jump:
                     # saut suspect : accepté seulement s'il se confirme
                     if self._pending and math.hypot(det.x - self._pending[0],
                                                     det.y - self._pending[1]) < self.max_jump / 3:
+                        self._raw_hist.clear()
+                        self._raw_hist.append((det.x, det.y))
                         if self.filter_type == "kalman":
                             self._kf_init(det.x, det.y)
                         else:
@@ -143,14 +153,19 @@ class PointerStabilizer:
                 else:
                     self._pending = None
                     if self.filter_type == "kalman":
-                        if d > self.dead_zone:
-                            self._kf_update(det.x, det.y)
+                        if d_prev <= self.dead_zone:
+                            # Dans la zone morte : figer la position et annuler la dérive de vitesse
+                            self._kf_x[2:] = 0.0
+                            self._kf_x[0], self._kf_x[1] = self.x, self.y
+                        else:
+                            self._kf_predict()
+                            self._kf_update(mx, my)
                     else:
-                        if d > self.dead_zone:
+                        if d_prev > self.dead_zone:
                             alpha = min(self.alpha_max,
-                                        max(self.alpha_min, d / self.speed_scale))
-                            self.x += alpha * (det.x - self.x)
-                            self.y += alpha * (det.y - self.y)
+                                        max(self.alpha_min, d_prev / self.speed_scale))
+                            self.x += alpha * (mx - self.x)
+                            self.y += alpha * (my - self.y)
             if accept:
                 self.lost = 0
                 st.detected = True

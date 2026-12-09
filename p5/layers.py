@@ -12,7 +12,24 @@ on efface le calque puis on rejoue tous les traits restants.
 
 import numpy as np
 
-from .draw_ops import capsule_region
+
+def _capsule_aa(width, height, x0, y0, x1, y1, radius):
+    """Zone et couverture anti-aliasee (0..1) d'un segment epais."""
+    bx0 = max(0, int(np.floor(min(x0, x1) - radius)) - 1)
+    by0 = max(0, int(np.floor(min(y0, y1) - radius)) - 1)
+    bx1 = min(width, int(np.ceil(max(x0, x1) + radius)) + 2)
+    by1 = min(height, int(np.ceil(max(y0, y1) + radius)) + 2)
+    if bx1 <= bx0 or by1 <= by0:
+        return None
+
+    xs = (np.arange(bx0, bx1, dtype=np.float32) + 0.5)[None, :]
+    ys = (np.arange(by0, by1, dtype=np.float32) + 0.5)[:, None]
+    dx, dy = x1 - x0, y1 - y0
+    l2 = dx * dx + dy * dy
+    t = 0.0 if l2 < 1e-9 else np.clip(((xs - x0) * dx + (ys - y0) * dy) / l2, 0.0, 1.0)
+    dist = np.sqrt((xs - (x0 + t * dx)) ** 2 + (ys - (y0 + t * dy)) ** 2) - radius
+    cov = np.clip(0.5 - dist, 0.0, 1.0)
+    return bx0, by0, bx1, by1, cov
 
 
 class DrawingLayer:
@@ -27,21 +44,32 @@ class DrawingLayer:
     # ------------------------------------------------------------------
     def _clear_pixels(self):
         self.color = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-        self.alpha = np.zeros((self.height, self.width), dtype=bool)
+        self.alpha = np.zeros((self.height, self.width), dtype=np.float32)
         self.bbox = None                  # zone touchee (x0, y0, x1, y1)
 
     def _apply(self, x0, y0, x1, y1, radius, color, erase):
-        """Applique un segment epais sur les tableaux color / alpha."""
-        region = capsule_region(self.width, self.height, x0, y0, x1, y1, radius)
+        """Applique un segment epais anti-aliase sur color / alpha."""
+        region = _capsule_aa(self.width, self.height, x0, y0, x1, y1, radius)
         if region is None:
             return
-        bx0, by0, bx1, by1, mask = region
+        bx0, by0, bx1, by1, cov = region
+        if not np.any(cov > 0.0):
+            return
 
+        a_dst = self.alpha[by0:by1, bx0:bx1]
         if erase:
-            self.alpha[by0:by1, bx0:bx1][mask] = False
+            a_dst *= (1.0 - cov)
         else:
-            self.color[by0:by1, bx0:bx1][mask] = color
-            self.alpha[by0:by1, bx0:bx1][mask] = True
+            c_dst = self.color[by0:by1, bx0:bx1].astype(np.float32)
+            c_src = np.array(color, dtype=np.float32)
+            inv = 1.0 - cov
+            new_a = cov + a_dst * inv
+            safe_a = np.maximum(new_a, 1e-6)[..., None]
+            out_c = (c_src * cov[..., None] + c_dst * (a_dst * inv)[..., None]) / safe_a
+            mask = cov > 0.0
+            c_dst[mask] = out_c[mask]
+            self.color[by0:by1, bx0:bx1] = np.clip(c_dst + 0.5, 0, 255).astype(np.uint8)
+            a_dst[:] = new_a
 
         if self.bbox is None:
             self.bbox = [bx0, by0, bx1, by1]
@@ -106,9 +134,13 @@ class DrawingLayer:
 
     # ------------------------------------------------------------------
     def composite_onto(self, target):
-        """Copie les traits sur 'target' (image BGR de meme taille)."""
+        """Copie les traits anti-aliases sur 'target' (image BGR de meme taille)."""
         if self.bbox is None:
             return
         x0, y0, x1, y1 = self.bbox
-        m = self.alpha[y0:y1, x0:x1]
-        target[y0:y1, x0:x1][m] = self.color[y0:y1, x0:x1][m]
+        a = self.alpha[y0:y1, x0:x1][..., None]
+        if not np.any(a > 0.0):
+            return
+        dst = target[y0:y1, x0:x1].astype(np.float32)
+        src = self.color[y0:y1, x0:x1].astype(np.float32)
+        target[y0:y1, x0:x1] = np.clip(dst * (1.0 - a) + src * a + 0.5, 0, 255).astype(np.uint8)

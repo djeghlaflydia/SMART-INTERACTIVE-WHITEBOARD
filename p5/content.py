@@ -32,8 +32,9 @@ from .ui import (
     PURPLE, RED, TEXT_DARK, WHITE, PAPER, put_text, put_text_center,
 )
 
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp")
-MAX_IMAGE_SIDE = 1600         # les grandes images sont reduites au chargement
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
+DOC_EXTENSIONS = (".pdf", ".txt", ".md") + IMAGE_EXTENSIONS
+MAX_IMAGE_SIDE = 3840         # les tres grandes images (>4K) sont reduites proprement au chargement
 
 
 # ======================================================================
@@ -88,24 +89,35 @@ def sample_images():
     ]
 
 
+def load_single_image(path):
+    """Charge une image depuis un fichier en BGR uint8 haute qualite."""
+    img = cv2.imread(path)
+    if img is None:
+        return None
+    h, w = img.shape[:2]
+    m = max(h, w)
+    if m > MAX_IMAGE_SIDE:
+        scale = MAX_IMAGE_SIDE / float(m)
+        img = cv2.resize(img, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                         interpolation=cv2.INTER_AREA)
+    return img
+
+
 def load_images(folder=None):
     """
-    Charge les images du dossier (png, jpg, bmp) en BGR uint8.
-    cv2.imread est utilise pour LIRE le fichier (decodage PNG / JPEG).
-    Sans dossier ou sans image : images de demonstration generees.
+    Charge uniquement les vraies images du dossier (png, jpg, bmp, webp) en BGR uint8.
+    Retourne une liste vide s'il n'y a aucune image reelle.
     """
     images = []
     if folder and os.path.isdir(folder):
         for name in sorted(os.listdir(folder)):
             if not name.lower().endswith(IMAGE_EXTENSIONS):
                 continue
-            img = cv2.imread(os.path.join(folder, name))
-            if img is None:
-                continue
-            factor = int(np.ceil(max(img.shape[:2]) / MAX_IMAGE_SIDE))
-            images.append((os.path.splitext(name)[0], downscale_mean(img, factor)))
+            img = load_single_image(os.path.join(folder, name))
+            if img is not None:
+                images.append((os.path.splitext(name)[0], img))
 
-    return images if images else sample_images()
+    return images
 
 
 # ======================================================================
@@ -224,3 +236,146 @@ def _render_page(spec, w, h):
 def build_lesson_pages(width, height):
     """Rend les pages de la lecon (images BGR de taille width x height)."""
     return [_render_page(spec, width, height) for spec in LESSON]
+
+
+def _fit_image_to_page(img, width, height):
+    """Place une image centree sur une page PAPER de taille width x height."""
+    page = np.full((height, width, 3), PAPER, np.uint8)
+    ih, iw = img.shape[:2]
+    pad = 20
+    scale = min((width - 2 * pad) / float(iw), (height - 2 * pad) / float(ih))
+    nw = max(1, int(round(iw * scale)))
+    nh = max(1, int(round(ih * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4
+    resized = cv2.resize(img, (nw, nh), interpolation=interp)
+    ox = (width - nw) // 2
+    oy = (height - nh) // 2
+    page[oy:oy + nh, ox:ox + nw] = resized
+    return page
+
+
+def _render_text_pages(title, text, width, height):
+    """Découpe un texte (TXT/MD/PDF) en pages lisibles de taille width x height."""
+    from .ui import wrap_text
+    lines = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            lines.append("")
+        else:
+            lines.extend(wrap_text(s, 78))
+
+    per_page = max(6, (height - 130) // 34)
+    chunks = [lines[i:i + per_page] for i in range(0, max(1, len(lines)), per_page)]
+    pages = []
+    for idx, chunk in enumerate(chunks):
+        page = np.full((height, width, 3), PAPER, np.uint8)
+        hdr = f"{title} ({idx + 1}/{len(chunks)})" if len(chunks) > 1 else title
+        _title(page, hdr[:52])
+        y = 122
+        for line in chunk:
+            if line:
+                is_heading = line.startswith("#")
+                txt = line.lstrip("# ").strip() if is_heading else line
+                col = NAVY if is_heading else INK
+                sc = 0.78 if is_heading else 0.65
+                th = 2 if is_heading else 1
+                put_text(page, txt, 56, y, sc, col, th)
+            y += 34
+        pages.append(page)
+    return pages
+
+
+def load_document_pages(path, width, height):
+    """Charge un document reel (.pdf, .txt, .md, ou image) en liste de pages BGR."""
+    if not path or not os.path.isfile(path):
+        return []
+    ext = os.path.splitext(path)[1].lower()
+    name = os.path.splitext(os.path.basename(path))[0]
+
+    if ext in IMAGE_EXTENSIONS:
+        img = load_single_image(path)
+        return [_fit_image_to_page(img, width, height)] if img is not None else []
+
+    if ext in (".txt", ".md"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            return _render_text_pages(name, text, width, height)
+        except OSError:
+            return []
+
+    if ext == ".pdf":
+        # 1) Rendu haute resolution des pages PDF via macOS PDFKit (swift)
+        try:
+            import shutil
+            import subprocess
+            import tempfile
+            if os.path.isfile("/usr/bin/swift"):
+                tmp_dir = tempfile.mkdtemp(prefix="wb_pdf_")
+                try:
+                    swift_code = (
+                        "import Foundation\nimport PDFKit\nimport AppKit\n"
+                        "let url = URL(fileURLWithPath: CommandLine.arguments[1])\n"
+                        "let outDir = CommandLine.arguments[2]\n"
+                        "if let doc = PDFDocument(url: url) {\n"
+                        "  for i in 0..<doc.pageCount {\n"
+                        "    guard let page = doc.page(at: i) else { continue }\n"
+                        "    let rect = page.bounds(for: .mediaBox)\n"
+                        "    let scale: CGFloat = min(2.5, max(1.5, 1800.0 / max(rect.width, 1.0)))\n"
+                        "    let sz = NSSize(width: rect.width * scale, height: rect.height * scale)\n"
+                        "    let img = page.thumbnail(of: sz, for: .mediaBox)\n"
+                        "    if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),\n"
+                        "       let png = rep.representation(using: .png, properties: [:]) {\n"
+                        "      let outPath = String(format: \"%@/page_%04d.png\", outDir, i)\n"
+                        "      try? png.write(to: URL(fileURLWithPath: outPath))\n"
+                        "    }\n"
+                        "  }\n"
+                        "}\n"
+                    )
+                    res = subprocess.run(
+                        ["/usr/bin/swift", "-e", swift_code, path, tmp_dir],
+                        capture_output=True, timeout=25,
+                    )
+                    if res.returncode == 0:
+                        pngs = sorted(f for f in os.listdir(tmp_dir) if f.endswith(".png"))
+                        pages = []
+                        for f in pngs:
+                            im = cv2.imread(os.path.join(tmp_dir, f))
+                            if im is not None:
+                                pages.append(_fit_image_to_page(im, width, height))
+                        if pages:
+                            return pages
+                finally:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+        # 2) Repli : pypdf pour extraire le texte par page
+        try:
+            import pypdf
+            reader = pypdf.PdfReader(path)
+            pages = []
+            for idx, pdf_page in enumerate(reader.pages):
+                txt = (pdf_page.extract_text() or "").strip()
+                if not txt:
+                    txt = f"(Page {idx + 1} - no extractable text)"
+                pages.extend(_render_text_pages(f"{name} - p.{idx + 1}", txt, width, height))
+            if pages:
+                return pages
+        except Exception:
+            pass
+    return []
+
+
+def load_documents_from_folder(folder, width, height):
+    """Charge le premier document reel trouve dans un dossier (ou [] si vide)."""
+    if not folder or not os.path.isdir(folder):
+        return "", []
+    for name in sorted(os.listdir(folder)):
+        if name.lower().endswith(DOC_EXTENSIONS):
+            full = os.path.join(folder, name)
+            pages = load_document_pages(full, width, height)
+            if pages:
+                return os.path.splitext(name)[0], pages
+    return "", []
