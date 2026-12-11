@@ -306,52 +306,32 @@ def load_document_pages(path, width, height):
             return []
 
     if ext == ".pdf":
-        # 1) Rendu haute resolution des pages PDF via macOS PDFKit (swift)
+        # Rendu multiplateforme des pages PDF avec PyMuPDF.
+        # Contrairement a PDFKit, PyMuPDF fonctionne sous Windows, macOS et Linux.
         try:
-            import shutil
-            import subprocess
-            import tempfile
-            if os.path.isfile("/usr/bin/swift"):
-                tmp_dir = tempfile.mkdtemp(prefix="wb_pdf_")
-                try:
-                    swift_code = (
-                        "import Foundation\nimport PDFKit\nimport AppKit\n"
-                        "let url = URL(fileURLWithPath: CommandLine.arguments[1])\n"
-                        "let outDir = CommandLine.arguments[2]\n"
-                        "if let doc = PDFDocument(url: url) {\n"
-                        "  for i in 0..<doc.pageCount {\n"
-                        "    guard let page = doc.page(at: i) else { continue }\n"
-                        "    let rect = page.bounds(for: .mediaBox)\n"
-                        "    let scale: CGFloat = min(2.5, max(1.5, 1800.0 / max(rect.width, 1.0)))\n"
-                        "    let sz = NSSize(width: rect.width * scale, height: rect.height * scale)\n"
-                        "    let img = page.thumbnail(of: sz, for: .mediaBox)\n"
-                        "    if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),\n"
-                        "       let png = rep.representation(using: .png, properties: [:]) {\n"
-                        "      let outPath = String(format: \"%@/page_%04d.png\", outDir, i)\n"
-                        "      try? png.write(to: URL(fileURLWithPath: outPath))\n"
-                        "    }\n"
-                        "  }\n"
-                        "}\n"
+            import pymupdf
+
+            pages = []
+            with pymupdf.open(path) as pdf:
+                for idx, pdf_page in enumerate(pdf):
+                    rect = pdf_page.rect
+                    scale = min(2.5, max(1.5, 1800.0 / max(rect.width, 1.0)))
+                    pix = pdf_page.get_pixmap(
+                        matrix=pymupdf.Matrix(scale, scale),
+                        colorspace=pymupdf.csRGB,
+                        alpha=False,
                     )
-                    res = subprocess.run(
-                        ["/usr/bin/swift", "-e", swift_code, path, tmp_dir],
-                        capture_output=True, timeout=25,
-                    )
-                    if res.returncode == 0:
-                        pngs = sorted(f for f in os.listdir(tmp_dir) if f.endswith(".png"))
-                        pages = []
-                        for f in pngs:
-                            im = cv2.imread(os.path.join(tmp_dir, f))
-                            if im is not None:
-                                pages.append(_fit_image_to_page(im, width, height))
-                        if pages:
-                            return pages
-                finally:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    image = np.frombuffer(pix.samples, dtype=np.uint8)
+                    image = image.reshape(pix.height, pix.width, pix.n)
+                    # PyMuPDF fournit du RGB ; l'application utilise des images BGR (OpenCV).
+                    image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+                    pages.append(_fit_image_to_page(image, width, height))
+            if pages:
+                return pages
         except Exception:
             pass
 
-        # 2) Repli : pypdf pour extraire le texte par page
+        # Repli texte pour les environnements ou PyMuPDF n'est pas disponible.
         try:
             import pypdf
             reader = pypdf.PdfReader(path)
@@ -365,6 +345,7 @@ def load_document_pages(path, width, height):
                 return pages
         except Exception:
             pass
+
     return []
 
 

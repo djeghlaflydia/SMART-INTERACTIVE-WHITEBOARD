@@ -556,28 +556,46 @@ class WhiteboardApp:
             self.say(f"Loaded: {name} ({len(pages)}p)")
 
     def _open_os_file_dialog(self, mode):
-        """Ouvre le selecteur de fichiers natif macOS via osascript (sans Tkinter)."""
+        """Ouvre un selecteur de fichiers natif compatible Windows, macOS et Linux."""
         try:
+            import tkinter as tk
+            from tkinter import filedialog
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                root.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+
             if mode == "images":
-                script = (
-                    'POSIX path of (choose file with prompt "Select an image" '
-                    'of type {"png", "jpg", "jpeg", "bmp", "webp", "public.image"})'
-                )
+                filetypes = [
+                    ("Images", "*.png *.jpg *.jpeg *.bmp *.webp"),
+                    ("All files", "*.*"),
+                ]
+                title = "Select an image"
             else:
-                script = (
-                    'POSIX path of (choose file with prompt "Select a document" '
-                    'of type {"pdf", "txt", "md", "png", "jpg", "jpeg", "bmp", "com.adobe.pdf", "public.plain-text", "public.image"})'
-                )
-            res = subprocess.run(
-                ["/usr/bin/osascript", "-e", script],
-                capture_output=True, text=True, timeout=120,
-            )
-            path = res.stdout.strip()
-            if res.returncode == 0 and path:
+                filetypes = [
+                    ("Documents and images", "*.pdf *.txt *.md *.png *.jpg *.jpeg *.bmp *.webp"),
+                    ("PDF files", "*.pdf"),
+                    ("Text files", "*.txt *.md"),
+                    ("Images", "*.png *.jpg *.jpeg *.bmp *.webp"),
+                    ("All files", "*.*"),
+                ]
+                title = "Select a document"
+
+            try:
+                path = filedialog.askopenfilename(title=title, filetypes=filetypes)
+            finally:
+                root.destroy()
+
+            if path:
                 self._load_file_into_mode(path, mode)
-                self.file_browser = None
-        except Exception:
-            self.say("OS dialog unavailable")
+                if self.file_browser is not None:
+                    self.file_browser = None
+                    self._relayout()
+        except Exception as exc:
+            self.say(f"File dialog unavailable: {exc}")
 
     def _relayout(self):
         """Reconstruit les boutons et les enregistre comme zones pour P4."""
